@@ -17,17 +17,25 @@ gate before optimizing with Contraction Hierarchies in v0.2.
 
 ## Results
 
-| Metric (|geo − OSRM| / OSRM) | Value |
-|---|---|
-| **Distance — median abs error** | **0.47 %** |
-| Distance — mean abs error | 2.75 % |
-| Distance — within ±2 % | 42 / 58 |
-| Distance — within ±5 % | 48 / 58 |
-| Distance — p90 / max abs | 12.4 % / 23.4 % |
-| **Time ratio geo/OSRM — median** | **0.76** |
+| Metric (|geo − OSRM| / OSRM) | no turn restr. | **with turn restr.** |
+|---|---|---|
+| Distance — median abs error | 0.47 % | **0.45 %** |
+| Distance — mean abs error | 2.75 % | 2.71 % |
+| Distance — within ±2 % | 42 / 58 | **45 / 58** |
+| Distance — within ±5 % | 48 / 58 | 48 / 58 |
+| Distance — p90 / max abs | 12.4 % / 23.4 % | 11.3 % / 23.4 % |
+| Time ratio geo/OSRM — median | 0.76 | 0.76 |
 
 Reference route (Plaza de Armas → Puente Alto): georoute **29.36 km**, OSRM
 **29.35 km** — a 10 m difference.
+
+**Turn restrictions** (added after the first parity run): the Santiago extract
+yields **5162** restrictions from 5638 `type=restriction` relations. They nudge
+the aggregate metrics modestly (±2 % band 42→45/58) — random long routes diverge
+mainly on the speed/length trade-off, not turn bans — but they change **28.8 %
+of short urban routes** (250-pair sample), exactly where individual maneuvers
+matter. The turn-aware route is never faster than the unrestricted one, as
+expected (restrictions only remove options).
 
 ## Interpretation
 
@@ -46,10 +54,12 @@ Reference route (Plaza de Armas → Puente Alto): georoute **29.36 km**, OSRM
   *distances* of two time-optimal paths optimized under different speeds will
   differ wherever the network offers a speed/length trade-off.
 
-## Known v0.1 limitations this surfaces (→ v0.2)
+## Known limitations this surfaces (→ v0.2)
 
-1. **Turn restrictions & access relations** are not yet modeled; OSRM enforces
-   them. Some tail cases are georoute taking a maneuver OSRM forbids.
+1. ~~**Turn restrictions**~~ — **done.** `no_*` / `only_*` via-node restrictions
+   are parsed and enforced through edge-based turn-aware search. `via`-way
+   restrictions remain unsupported. Isochrones and OD matrices are still
+   node-based (turn-agnostic).
 2. **Node snapping vs edge snapping:** georoute snaps a query to the nearest
    *node*; OSRM snaps to the nearest point on an *edge*. On long edges this
    shifts the entrance point and the route. A spatial index + edge snapping is a

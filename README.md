@@ -15,8 +15,8 @@ Smelt, Anvil, Cantus, Criterium).
 
 | Capability | Command | Notes |
 |---|---|---|
-| OSM PBF → routable graph | `build` | CSR graph, car/foot profiles |
-| Fastest path A→B | `route` | Dijkstra or A* (haversine heuristic) |
+| OSM PBF → routable graph | `build` | CSR graph, car/foot profiles, turn restrictions |
+| Fastest path A→B | `route` | Dijkstra or A* (haversine heuristic), turn-aware |
 | Isochrones | `isochrone` | reachability polygons per time cutoff |
 | Origin–destination matrix | `matrix` | parallel one-to-all (Rayon) |
 | Spatial accessibility (2SFCA) | `access` | two-step floating catchment area |
@@ -75,9 +75,10 @@ crates/
     src/
       geo.rs            # haversine + convex hull (dependency-free)
       profile.rs        # car / foot speed & access rules
+      restriction.rs    # turn-restriction table (no_* / only_*)
       graph.rs          # CSR graph, nearest-node snap, (de)serialization
-      osm.rs            # two-pass PBF → graph builder
-      algo/             # Dijkstra (path + one-to-all) and A*
+      osm.rs            # two-pass PBF → graph builder (ways + restriction relations)
+      algo/             # Dijkstra, A*, and edge-based turn-aware search
       isochrone.rs      # reachability polygons → GeoJSON
       accessibility.rs  # OD matrix + 2SFCA
   georoute-cli/         # `georoute` binary
@@ -89,9 +90,12 @@ same graph answers "fastest" and "how far" queries.
 ## Roadmap
 
 - **v0.1 (done):** PBF parser, Dijkstra/A* + profiles, isochrones, OD matrix, 2SFCA.
-- **v0.2:** Contraction Hierarchies for continental scale; concave-hull
-  (alpha-shape) isochrones; spatial index for snapping; GTFS public transport;
-  Gaussian-decay 2SFCA (E2SFCA); PyO3 + WASM targets.
+- **Validated** against OSRM on Santiago — see [PARITY.md](PARITY.md) (median
+  distance error 0.45 %).
+- **v0.2 (in progress):** turn restrictions (done — `no_*`/`only_*` via-node,
+  edge-based turn-aware search). Next: Contraction Hierarchies for continental
+  scale; concave-hull (alpha-shape) isochrones; spatial index + edge snapping;
+  GTFS public transport; Gaussian-decay 2SFCA (E2SFCA); PyO3 + WASM targets.
 - **Validation:** cross-check times/routes against **OSRM** on a bounded area
   before optimizing.
 

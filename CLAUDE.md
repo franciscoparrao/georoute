@@ -20,8 +20,11 @@ salud, admisión) y equidad en Chile.
 - [x] Dijkstra/A* con perfiles (auto, caminata). (`algo/`, `profile.rs`)
 - [x] Isócronas (polígonos de tiempo de viaje). (`isochrone.rs`, convex hull → GeoJSON)
 - [x] Matriz origen-destino y métricas de accesibilidad (2SFCA). (`accessibility.rs`, Rayon)
+- [x] (v0.2) Turn restrictions: `no_*`/`only_*` via-node, búsqueda edge-based
+      turn-aware (`restriction.rs`, `algo/turn.rs`). 5162 restricciones en Santiago;
+      cambia 28.8% de rutas urbanas cortas. Paridad OSRM validada (PARITY.md).
 - [ ] (v0.2) Contraction Hierarchies para escala; transporte público (GTFS);
-      concave-hull isócronas; spatial index para snapping; PyO3 + WASM.
+      concave-hull isócronas; spatial index + edge snapping; PyO3 + WASM.
 
 ## Arquitectura tentativa
 - `georoute-core`: grafo, algoritmos de caminos, isócronas.

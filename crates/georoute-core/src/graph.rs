@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::geo::haversine;
+use crate::restriction::TurnRestrictions;
 
 /// A directed edge as produced by the OSM builder, before CSR packing.
 #[derive(Debug, Clone, Copy)]
@@ -17,6 +18,8 @@ pub struct RawEdge {
     pub time_s: f32,
     /// Geometric length in meters.
     pub length_m: f32,
+    /// Dense id of the OSM way this edge belongs to (for turn restrictions).
+    pub way: u32,
 }
 
 /// Immutable routable graph in CSR layout.
@@ -34,6 +37,11 @@ pub struct Graph {
     times: Vec<f32>,
     /// Edge lengths in meters, parallel to `targets`.
     lengths: Vec<f32>,
+    /// Dense way id per edge, parallel to `targets` (for turn restrictions).
+    edge_ways: Vec<u32>,
+    /// Turn restrictions over `(via_node, from_way, to_way)`. Empty ⇒ none.
+    #[serde(default)]
+    restrictions: TurnRestrictions,
     /// Name of the profile used to build this graph.
     pub profile: String,
 }
@@ -77,6 +85,50 @@ impl Graph {
         self.coords[node as usize]
     }
 
+    /// Turn restrictions attached to this graph.
+    #[inline]
+    pub fn restrictions(&self) -> &TurnRestrictions {
+        &self.restrictions
+    }
+
+    /// Whether this graph carries any turn restrictions.
+    #[inline]
+    pub fn has_restrictions(&self) -> bool {
+        !self.restrictions.is_empty()
+    }
+
+    // --- Edge-based accessors (for turn-aware search) ----------------------
+
+    /// CSR edge-id range of a node's outgoing edges.
+    #[inline]
+    pub fn out_edges(&self, node: u32) -> std::ops::Range<usize> {
+        self.offsets[node as usize] as usize..self.offsets[node as usize + 1] as usize
+    }
+
+    /// Head (destination) node of edge `e`.
+    #[inline]
+    pub fn edge_target(&self, e: usize) -> u32 {
+        self.targets[e]
+    }
+
+    /// Travel time of edge `e` in seconds.
+    #[inline]
+    pub fn edge_time(&self, e: usize) -> f32 {
+        self.times[e]
+    }
+
+    /// Length of edge `e` in meters.
+    #[inline]
+    pub fn edge_length(&self, e: usize) -> f32 {
+        self.lengths[e]
+    }
+
+    /// Dense way id of edge `e`.
+    #[inline]
+    pub fn edge_way(&self, e: usize) -> u32 {
+        self.edge_ways[e]
+    }
+
     /// Snap a `[lon, lat]` query point to the nearest graph node by
     /// great-circle distance. Brute force — fine for city-scale graphs; a
     /// spatial index is a v0.2 optimization. Returns `(node, distance_m)`.
@@ -88,11 +140,24 @@ impl Graph {
             .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
     }
 
-    /// Build a CSR graph from a raw edge list and node attributes.
+    /// Build a CSR graph from a raw edge list and node attributes, with no
+    /// turn restrictions. Convenience wrapper over [`Graph::from_edges_with`].
     pub fn from_edges(
         coords: Vec<[f64; 2]>,
         osm_ids: Vec<i64>,
+        edges: Vec<RawEdge>,
+        profile: String,
+    ) -> Graph {
+        Self::from_edges_with(coords, osm_ids, edges, TurnRestrictions::default(), profile)
+    }
+
+    /// Build a CSR graph from a raw edge list, node attributes and turn
+    /// restrictions.
+    pub fn from_edges_with(
+        coords: Vec<[f64; 2]>,
+        osm_ids: Vec<i64>,
         mut edges: Vec<RawEdge>,
+        restrictions: TurnRestrictions,
         profile: String,
     ) -> Graph {
         let n = coords.len();
@@ -110,6 +175,7 @@ impl Graph {
         let mut targets = vec![0u32; m];
         let mut times = vec![0f32; m];
         let mut lengths = vec![0f32; m];
+        let mut edge_ways = vec![0u32; m];
         // Edges are sorted by `from`, so a running cursor per source fills CSR.
         let mut cursor = offsets.clone();
         for e in &edges {
@@ -117,6 +183,7 @@ impl Graph {
             targets[slot] = e.to;
             times[slot] = e.time_s;
             lengths[slot] = e.length_m;
+            edge_ways[slot] = e.way;
             cursor[e.from as usize] += 1;
         }
 
@@ -127,6 +194,8 @@ impl Graph {
             targets,
             times,
             lengths,
+            edge_ways,
+            restrictions,
             profile,
         }
     }
@@ -160,6 +229,7 @@ pub(crate) mod tests {
             to,
             time_s: t,
             length_m: t * 10.0,
+            way: 0,
         };
         // bidirectional ring 0-1-2-3-0
         let edges = vec![

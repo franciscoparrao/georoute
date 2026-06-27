@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
 use georoute_core::accessibility::{od_matrix, snap_places, two_sfca};
-use georoute_core::algo::{astar_path, dijkstra_path};
+use georoute_core::algo::{astar_path, dijkstra_path, turn_aware_path};
 use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
 use georoute_core::{Graph, Profile, path_to_geojson};
 
@@ -48,6 +48,9 @@ enum Command {
         /// Search algorithm: astar or dijkstra.
         #[arg(long, default_value = "astar")]
         algo: String,
+        /// Ignore turn restrictions even if the graph carries them.
+        #[arg(long)]
+        ignore_turns: bool,
     },
     /// Isochrone polygons reachable within the given minute cutoffs.
     Isochrone {
@@ -93,7 +96,9 @@ enum Command {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Build { input, profile, output } => cmd_build(input, &profile, output),
-        Command::Route { graph, from, to, algo } => cmd_route(graph, &from, &to, &algo),
+        Command::Route { graph, from, to, algo, ignore_turns } => {
+            cmd_route(graph, &from, &to, &algo, ignore_turns)
+        }
         Command::Isochrone { graph, from, minutes } => cmd_isochrone(graph, &from, &minutes),
         Command::Matrix { graph, origins, destinations } => {
             cmd_matrix(graph, origins, destinations)
@@ -117,17 +122,32 @@ fn cmd_build(input: PathBuf, profile: &str, output: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn cmd_route(graph: PathBuf, from: &str, to: &str, algo: &str) -> Result<()> {
+fn cmd_route(graph: PathBuf, from: &str, to: &str, algo: &str, ignore_turns: bool) -> Result<()> {
     let g = load_graph(&graph)?;
     let src = snap(&g, parse_coord(from)?)?;
     let dst = snap(&g, parse_coord(to)?)?;
-    let path = match algo {
-        "astar" => astar_path(&g, src, dst),
-        "dijkstra" => dijkstra_path(&g, src, dst),
+    let use_heuristic = match algo {
+        "astar" => true,
+        "dijkstra" => false,
         other => bail!("unknown algo '{other}' (use astar or dijkstra)"),
+    };
+    // Honor turn restrictions when the graph carries them (edge-based search),
+    // unless explicitly disabled.
+    let turns = g.has_restrictions() && !ignore_turns;
+    let path = if turns {
+        turn_aware_path(&g, src, dst, use_heuristic)
+    } else if use_heuristic {
+        astar_path(&g, src, dst)
+    } else {
+        dijkstra_path(&g, src, dst)
     }
     .ok_or_else(|| anyhow!("no route found between the given points"))?;
-    eprintln!("{:.1} min, {:.0} m", path.time_s / 60.0, path.length_m);
+    eprintln!(
+        "{:.1} min, {:.0} m{}",
+        path.time_s / 60.0,
+        path.length_m,
+        if turns { " (turn-aware)" } else { "" }
+    );
     println!("{}", path_to_geojson(&g, &path));
     Ok(())
 }

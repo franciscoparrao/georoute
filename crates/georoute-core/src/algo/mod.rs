@@ -5,3 +5,6 @@ pub use dijkstra::{Path, dijkstra_path, one_to_all};
 
 mod astar;
 pub use astar::astar_path;
+
+mod turn;
+pub use turn::turn_aware_path;
