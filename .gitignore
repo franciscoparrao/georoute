@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+Cargo.lock.bak
+
+# Build artifacts and data caches
+*.grt
+/data/*.osm.pbf
+
+# Generated outputs (keep the small input sample CSVs)
+/data/iso_*.geojson
+/data/acceso_*.csv
+/data/santiago-*.grt

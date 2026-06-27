@@ -1,0 +1,51 @@
+//! # georoute-core
+//!
+//! Routing and accessibility over OpenStreetMap networks — a lightweight,
+//! pure-Rust alternative to OSRM/Valhalla/r5 focused on territorial-equity
+//! analysis (access to health, schools) rather than turn-by-turn navigation.
+//!
+//! Pipeline: [`osm::graph_from_pbf`] turns a `.osm.pbf` extract plus a
+//! [`profile::Profile`] into a CSR [`graph::Graph`], over which you can run
+//! [`algo`] shortest paths, [`isochrone`] reachability polygons, and
+//! [`accessibility`] OD matrices and 2SFCA scores.
+//!
+//! ```no_run
+//! use georoute_core::{osm, profile::Profile, algo};
+//! let g = osm::graph_from_pbf("santiago.osm.pbf", &Profile::car()).unwrap();
+//! let from = g.nearest_node([-70.65, -33.44]).unwrap().0;
+//! let to = g.nearest_node([-70.60, -33.40]).unwrap().0;
+//! let path = algo::astar_path(&g, from, to).unwrap();
+//! println!("{:.1} min, {:.0} m", path.time_s / 60.0, path.length_m);
+//! ```
+
+pub mod accessibility;
+pub mod algo;
+pub mod geo;
+pub mod graph;
+pub mod isochrone;
+pub mod osm;
+pub mod profile;
+
+pub use graph::Graph;
+pub use profile::Profile;
+
+use algo::Path;
+
+/// Render a routed [`Path`] as a GeoJSON `Feature` with a `LineString`
+/// geometry and `time_s` / `length_m` properties.
+pub fn path_to_geojson(g: &Graph, path: &Path) -> String {
+    let coords: Vec<String> = path
+        .nodes
+        .iter()
+        .map(|&n| {
+            let c = g.coord(n);
+            format!("[{:.6},{:.6}]", c[0], c[1])
+        })
+        .collect();
+    format!(
+        r#"{{"type":"Feature","properties":{{"time_s":{:.1},"length_m":{:.1}}},"geometry":{{"type":"LineString","coordinates":[{}]}}}}"#,
+        path.time_s,
+        path.length_m,
+        coords.join(",")
+    )
+}

@@ -1,0 +1,7 @@
+//! Shortest-path algorithms over a [`Graph`](crate::graph::Graph).
+
+mod dijkstra;
+pub use dijkstra::{Path, dijkstra_path, one_to_all};
+
+mod astar;
+pub use astar::astar_path;

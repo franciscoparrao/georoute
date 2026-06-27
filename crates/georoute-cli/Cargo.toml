@@ -1,0 +1,17 @@
+[package]
+name = "georoute-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Command-line interface for georoute: build graphs, route, isochrones, OD matrices and 2SFCA"
+
+[[bin]]
+name = "georoute"
+path = "src/main.rs"
+
+[dependencies]
+georoute-core.workspace = true
+clap.workspace = true
+anyhow.workspace = true

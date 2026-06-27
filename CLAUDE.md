@@ -1,0 +1,44 @@
+# georoute — Routing y accesibilidad sobre redes (Rust, "OSRM/r5 lite")
+
+> **Estado:** v0.1 MVP funcional (2026-06-27). Workspace Rust con core + CLI,
+> 16 tests verdes, clippy limpio, validado end-to-end sobre PBF real.
+> Creado como IDEA 2026-06-10.
+> Familia de motores Rust del autor: SurtGIS, Hydroflux, Smelt, Anvil, Cantus, Criterium.
+> Doc madre: `~/proyectos/ideas-motores-rust.md` (idea J1).
+
+## Qué es
+Motor de análisis de redes sobre datos OSM: ruta más corta, isócronas y
+accesibilidad a servicios (salud, escuelas), con foco en equidad territorial.
+
+## El gap que llena
+Eje redes/accesibilidad ausente. El campo es **OSRM/Valhalla** (C++, pesado de
+montar), r5/r5py, networkx (lento). Encaja con tus proyectos sociales (JUNAEB,
+salud, admisión) y equidad en Chile.
+
+## Alcance MVP (v0.1)
+- [x] Parser de red OSM (PBF) a grafo enrutable. (`osm.rs`, two-pass → CSR)
+- [x] Dijkstra/A* con perfiles (auto, caminata). (`algo/`, `profile.rs`)
+- [x] Isócronas (polígonos de tiempo de viaje). (`isochrone.rs`, convex hull → GeoJSON)
+- [x] Matriz origen-destino y métricas de accesibilidad (2SFCA). (`accessibility.rs`, Rayon)
+- [ ] (v0.2) Contraction Hierarchies para escala; transporte público (GTFS);
+      concave-hull isócronas; spatial index para snapping; PyO3 + WASM.
+
+## Arquitectura tentativa
+- `georoute-core`: grafo, algoritmos de caminos, isócronas.
+- Targets: native (Rayon para OD masivo) + Python (PyO3) + CLI + WASM.
+- Salidas vectoriales/raster integrables con SurtGIS.
+
+## Validación / paridad numérica
+Cross-check tiempos/rutas contra **OSRM** en un área acotada.
+
+## Venue objetivo
+**Transactions in GIS** o **Computers, Environment and Urban Systems**.
+
+## Conexiones con tu ecosistema
+- Proyectos sociales (JUNAEB, salud, admisión) como casos de uso reales.
+- **esda-rs**: análisis espacial de los resultados de accesibilidad.
+
+## Próximos pasos al retomar
+1. Parsear un PBF chico a grafo y correr Dijkstra.
+2. Generar isócronas + 2SFCA a hospitales en una comuna.
+3. Validar contra OSRM antes de optimizar (CH).
