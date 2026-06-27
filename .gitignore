@@ -10,3 +10,6 @@ Cargo.lock.bak
 /data/iso_*.geojson
 /data/acceso_*.csv
 /data/santiago-*.grt
+
+# OSRM build artifacts
+/data/santiago.osrm*
