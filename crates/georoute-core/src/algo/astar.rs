@@ -102,7 +102,7 @@ fn reconstruct(g: &Graph, prev: &[u32], src: u32, dst: u32, time_s: f64) -> Path
             length_m += e.length_m as f64;
         }
     }
-    Path { time_s, length_m, nodes }
+    Path { time_s, length_m, nodes, geom: Vec::new() }
 }
 
 #[cfg(test)]

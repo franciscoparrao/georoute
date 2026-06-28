@@ -23,8 +23,11 @@ salud, admisión) y equidad en Chile.
 - [x] (v0.2) Turn restrictions: `no_*`/`only_*` via-node, búsqueda edge-based
       turn-aware (`restriction.rs`, `algo/turn.rs`). 5162 restricciones en Santiago;
       cambia 28.8% de rutas urbanas cortas. Paridad OSRM validada (PARITY.md).
-- [ ] (v0.2) Contraction Hierarchies para escala; transporte público (GTFS);
-      concave-hull isócronas; spatial index + edge snapping; PyO3 + WASM.
+- [x] (v0.2) Spatial index (grilla) + edge snapping (`index.rs`, `algo/snap.rs`):
+      snap a arista con proyección, ruteo mid-edge multi-source/target. ~700× más
+      rápido que el escaneo O(n); paridad OSRM p90 11→7%, ±5% 48→52/58.
+- [ ] (v0.2) Contraction Hierarchies para escala; distance-weighted mode;
+      transporte público (GTFS); concave-hull isócronas; PyO3 + WASM.
 
 ## Arquitectura tentativa
 - `georoute-core`: grafo, algoritmos de caminos, isócronas.

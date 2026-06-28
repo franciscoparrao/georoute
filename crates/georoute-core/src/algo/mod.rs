@@ -8,3 +8,6 @@ pub use astar::astar_path;
 
 mod turn;
 pub use turn::turn_aware_path;
+
+mod snap;
+pub use snap::route_snapped;

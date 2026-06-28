@@ -6,11 +6,27 @@ use std::collections::BinaryHeap;
 use crate::graph::Graph;
 
 /// A computed route: total time, total length, and the node sequence.
+///
+/// `geom`, when non-empty, is the explicit `[lon, lat]` geometry — used by
+/// snapped routes whose endpoints are projected points, not graph vertices.
+/// When empty, geometry is the coordinates of `nodes`.
 #[derive(Debug, Clone)]
 pub struct Path {
     pub time_s: f64,
     pub length_m: f64,
     pub nodes: Vec<u32>,
+    pub geom: Vec<[f64; 2]>,
+}
+
+impl Path {
+    /// The route geometry as `[lon, lat]` points.
+    pub fn geometry(&self, g: &Graph) -> Vec<[f64; 2]> {
+        if self.geom.is_empty() {
+            self.nodes.iter().map(|&n| g.coord(n)).collect()
+        } else {
+            self.geom.clone()
+        }
+    }
 }
 
 /// Min-heap entry ordered by ascending cost.
@@ -115,7 +131,7 @@ fn reconstruct(g: &Graph, prev: &[u32], src: u32, dst: u32, time_s: f64) -> Path
             length_m += e.length_m as f64;
         }
     }
-    Path { time_s, length_m, nodes }
+    Path { time_s, length_m, nodes, geom: Vec::new() }
 }
 
 #[cfg(test)]

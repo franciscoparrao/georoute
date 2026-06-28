@@ -22,6 +22,7 @@ pub mod accessibility;
 pub mod algo;
 pub mod geo;
 pub mod graph;
+pub mod index;
 pub mod isochrone;
 pub mod osm;
 pub mod profile;
@@ -36,12 +37,9 @@ use algo::Path;
 /// geometry and `time_s` / `length_m` properties.
 pub fn path_to_geojson(g: &Graph, path: &Path) -> String {
     let coords: Vec<String> = path
-        .nodes
+        .geometry(g)
         .iter()
-        .map(|&n| {
-            let c = g.coord(n);
-            format!("[{:.6},{:.6}]", c[0], c[1])
-        })
+        .map(|c| format!("[{:.6},{:.6}]", c[0], c[1]))
         .collect();
     format!(
         r#"{{"type":"Feature","properties":{{"time_s":{:.1},"length_m":{:.1}}},"geometry":{{"type":"LineString","coordinates":[{}]}}}}"#,

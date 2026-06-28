@@ -62,7 +62,7 @@ fn max_speed_mps(g: &Graph) -> f64 {
 /// edge-based Dijkstra. Both return the optimal route.
 pub fn turn_aware_path(g: &Graph, src: u32, dst: u32, use_heuristic: bool) -> Option<Path> {
     if src == dst {
-        return Some(Path { time_s: 0.0, length_m: 0.0, nodes: vec![src] });
+        return Some(Path { time_s: 0.0, length_m: 0.0, nodes: vec![src], geom: Vec::new() });
     }
     let m = g.num_edges();
     let restr = g.restrictions();
@@ -136,7 +136,7 @@ fn reconstruct(g: &Graph, pred: &[u32], src: u32, last_edge: usize) -> Path {
         time_s += g.edge_time(e) as f64;
         length_m += g.edge_length(e) as f64;
     }
-    Path { time_s, length_m, nodes }
+    Path { time_s, length_m, nodes, geom: Vec::new() }
 }
 
 #[cfg(test)]

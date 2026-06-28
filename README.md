@@ -76,9 +76,10 @@ crates/
       geo.rs            # haversine + convex hull (dependency-free)
       profile.rs        # car / foot speed & access rules
       restriction.rs    # turn-restriction table (no_* / only_*)
-      graph.rs          # CSR graph, nearest-node snap, (de)serialization
+      index.rs          # grid spatial index → edge snapping
+      graph.rs          # CSR graph, (de)serialization
       osm.rs            # two-pass PBF → graph builder (ways + restriction relations)
-      algo/             # Dijkstra, A*, and edge-based turn-aware search
+      algo/             # Dijkstra, A*, turn-aware, and snapped routing
       isochrone.rs      # reachability polygons → GeoJSON
       accessibility.rs  # OD matrix + 2SFCA
   georoute-cli/         # `georoute` binary
@@ -92,10 +93,11 @@ same graph answers "fastest" and "how far" queries.
 - **v0.1 (done):** PBF parser, Dijkstra/A* + profiles, isochrones, OD matrix, 2SFCA.
 - **Validated** against OSRM on Santiago — see [PARITY.md](PARITY.md) (median
   distance error 0.45 %).
-- **v0.2 (in progress):** turn restrictions (done — `no_*`/`only_*` via-node,
-  edge-based turn-aware search). Next: Contraction Hierarchies for continental
-  scale; concave-hull (alpha-shape) isochrones; spatial index + edge snapping;
-  GTFS public transport; Gaussian-decay 2SFCA (E2SFCA); PyO3 + WASM targets.
+- **v0.2 (in progress):** turn restrictions (done) and spatial index + edge
+  snapping (done — ~700× faster snapping, p90 parity error 11→7 %). Next:
+  Contraction Hierarchies for continental scale; distance-weighted mode;
+  concave-hull (alpha-shape) isochrones; GTFS public transport; Gaussian-decay
+  2SFCA (E2SFCA); PyO3 + WASM targets.
 - **Validation:** cross-check times/routes against **OSRM** on a bounded area
   before optimizing.
 

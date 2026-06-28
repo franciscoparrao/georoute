@@ -6,6 +6,7 @@ use rayon::prelude::*;
 
 use crate::algo::one_to_all;
 use crate::graph::Graph;
+use crate::index::SpatialIndex;
 
 /// A georeferenced point of interest snapped onto the network.
 #[derive(Debug, Clone)]
@@ -34,6 +35,30 @@ pub fn snap_places(
                 snapped.push(Place { id, coord, value, node });
             }
             Some((_, d)) => dropped.push((id, d)),
+            None => dropped.push((id, f64::INFINITY)),
+        }
+    }
+    (snapped, dropped)
+}
+
+/// Snap places using a [`SpatialIndex`] — O(1) per point instead of the O(n)
+/// scan in [`snap_places`]. Each place takes the endpoint of its nearest road
+/// segment closer to the projection. Use this for large origin/destination sets.
+pub fn snap_places_indexed(
+    idx: &SpatialIndex,
+    places: impl IntoIterator<Item = (String, [f64; 2], f64)>,
+    max_snap_m: f64,
+) -> (Vec<Place>, Vec<(String, f64)>) {
+    let mut snapped = Vec::new();
+    let mut dropped = Vec::new();
+    for (id, coord, value) in places {
+        match idx.snap(coord) {
+            Some(s) if s.dist_m <= max_snap_m => {
+                let seg = idx.segment(s.seg);
+                let node = if s.t <= 0.5 { seg.u } else { seg.v };
+                snapped.push(Place { id, coord, value, node });
+            }
+            Some(s) => dropped.push((id, s.dist_m)),
             None => dropped.push((id, f64::INFINITY)),
         }
     }

@@ -17,14 +17,14 @@ gate before optimizing with Contraction Hierarchies in v0.2.
 
 ## Results
 
-| Metric (|geo − OSRM| / OSRM) | no turn restr. | **with turn restr.** |
-|---|---|---|
-| Distance — median abs error | 0.47 % | **0.45 %** |
-| Distance — mean abs error | 2.75 % | 2.71 % |
-| Distance — within ±2 % | 42 / 58 | **45 / 58** |
-| Distance — within ±5 % | 48 / 58 | 48 / 58 |
-| Distance — p90 / max abs | 12.4 % / 23.4 % | 11.3 % / 23.4 % |
-| Time ratio geo/OSRM — median | 0.76 | 0.76 |
+| Metric (|geo − OSRM| / OSRM) | node snap | + turn restr. | **+ edge snapping** |
+|---|---|---|---|
+| Distance — median abs error | 0.47 % | 0.45 % | **0.34 %** |
+| Distance — mean abs error | 2.75 % | 2.71 % | **2.00 %** |
+| Distance — within ±2 % | 42 / 58 | 45 / 58 | **45 / 58** |
+| Distance — within ±5 % | 48 / 58 | 48 / 58 | **52 / 58** |
+| Distance — p90 / max abs | 12.4 / 23.4 % | 11.3 / 23.4 % | **6.7 / 23.2 %** |
+| Time ratio geo/OSRM — median | 0.76 | 0.76 | 0.76 |
 
 Reference route (Plaza de Armas → Puente Alto): georoute **29.36 km**, OSRM
 **29.35 km** — a 10 m difference.
@@ -36,6 +36,15 @@ mainly on the speed/length trade-off, not turn bans — but they change **28.8 %
 of short urban routes** (250-pair sample), exactly where individual maneuvers
 matter. The turn-aware route is never faster than the unrestricted one, as
 expected (restrictions only remove options).
+
+**Edge snapping** (third run): projecting query points onto the nearest road
+*segment* (and routing from there with the partial-edge cost), instead of
+snapping to the nearest vertex, sharply tightens the tail — **p90 11.3 → 6.7 %**,
+within ±5 % 48 → 52/58 — because the entry/exit point now matches OSRM's. It is
+backed by a uniform-grid spatial index that also makes snapping **~700× faster**
+than the previous O(n) vertex scan (25 ms → 35 µs per query on 737k nodes;
+335 ms one-time index build). The residual max ~23 % is a couple of routes where
+the speed/length objective genuinely picks a different road.
 
 ## Interpretation
 
@@ -60,12 +69,13 @@ expected (restrictions only remove options).
    are parsed and enforced through edge-based turn-aware search. `via`-way
    restrictions remain unsupported. Isochrones and OD matrices are still
    node-based (turn-agnostic).
-2. **Node snapping vs edge snapping:** georoute snaps a query to the nearest
-   *node*; OSRM snaps to the nearest point on an *edge*. On long edges this
-   shifts the entrance point and the route. A spatial index + edge snapping is a
-   v0.2 item.
+2. ~~**Node snapping vs edge snapping**~~ — **done.** A uniform-grid spatial
+   index (`index.rs`) snaps to the nearest road *segment* with projection, and
+   `route_snapped` (`algo/snap.rs`) routes from the projected point with
+   multi-source/multi-target partial-edge costs. ~700× faster snapping, too.
 3. A **distance-weighted mode** would allow a pure topology comparison (same
    objective on both engines), isolating network parity from profile effects.
+   This is the main remaining lever on the residual tail.
 
 ## Running OSRM locally
 

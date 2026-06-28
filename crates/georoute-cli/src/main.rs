@@ -9,8 +9,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
-use georoute_core::accessibility::{od_matrix, snap_places, two_sfca};
-use georoute_core::algo::{astar_path, dijkstra_path, turn_aware_path};
+use georoute_core::accessibility::{od_matrix, snap_places_indexed, two_sfca};
+use georoute_core::algo::route_snapped;
+use georoute_core::index::SpatialIndex;
 use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
 use georoute_core::{Graph, Profile, path_to_geojson};
 
@@ -124,29 +125,29 @@ fn cmd_build(input: PathBuf, profile: &str, output: PathBuf) -> Result<()> {
 
 fn cmd_route(graph: PathBuf, from: &str, to: &str, algo: &str, ignore_turns: bool) -> Result<()> {
     let g = load_graph(&graph)?;
-    let src = snap(&g, parse_coord(from)?)?;
-    let dst = snap(&g, parse_coord(to)?)?;
+    let idx = SpatialIndex::build(&g);
+    let origin = idx
+        .snap(parse_coord(from)?)
+        .ok_or_else(|| anyhow!("origin is not near any road"))?;
+    let dest = idx
+        .snap(parse_coord(to)?)
+        .ok_or_else(|| anyhow!("destination is not near any road"))?;
     let use_heuristic = match algo {
         "astar" => true,
         "dijkstra" => false,
         other => bail!("unknown algo '{other}' (use astar or dijkstra)"),
     };
-    // Honor turn restrictions when the graph carries them (edge-based search),
-    // unless explicitly disabled.
+    // Honor turn restrictions when the graph carries them, unless disabled.
     let turns = g.has_restrictions() && !ignore_turns;
-    let path = if turns {
-        turn_aware_path(&g, src, dst, use_heuristic)
-    } else if use_heuristic {
-        astar_path(&g, src, dst)
-    } else {
-        dijkstra_path(&g, src, dst)
-    }
-    .ok_or_else(|| anyhow!("no route found between the given points"))?;
+    let path = route_snapped(&g, &idx, &origin, &dest, use_heuristic, turns)
+        .ok_or_else(|| anyhow!("no route found between the given points"))?;
     eprintln!(
-        "{:.1} min, {:.0} m{}",
+        "{:.1} min, {:.0} m{} (snapped {:.0}+{:.0} m to road)",
         path.time_s / 60.0,
         path.length_m,
-        if turns { " (turn-aware)" } else { "" }
+        if turns { ", turn-aware" } else { "" },
+        origin.dist_m,
+        dest.dist_m
     );
     println!("{}", path_to_geojson(&g, &path));
     Ok(())
@@ -170,8 +171,9 @@ fn cmd_isochrone(graph: PathBuf, from: &str, minutes: &str) -> Result<()> {
 
 fn cmd_matrix(graph: PathBuf, origins: PathBuf, destinations: PathBuf) -> Result<()> {
     let g = load_graph(&graph)?;
-    let (origins, dropped_o) = snap_places(&g, read_places(&origins)?, f64::INFINITY);
-    let (dests, dropped_d) = snap_places(&g, read_places(&destinations)?, f64::INFINITY);
+    let idx = SpatialIndex::build(&g);
+    let (origins, dropped_o) = snap_places_indexed(&idx, read_places(&origins)?, f64::INFINITY);
+    let (dests, dropped_d) = snap_places_indexed(&idx, read_places(&destinations)?, f64::INFINITY);
     warn_dropped("origin", &dropped_o);
     warn_dropped("destination", &dropped_d);
 
@@ -203,8 +205,9 @@ fn cmd_access(
     max_snap: f64,
 ) -> Result<()> {
     let g = load_graph(&graph)?;
-    let (demand, dropped_d) = snap_places(&g, read_places(&demand)?, max_snap);
-    let (supply, dropped_s) = snap_places(&g, read_places(&supply)?, max_snap);
+    let idx = SpatialIndex::build(&g);
+    let (demand, dropped_d) = snap_places_indexed(&idx, read_places(&demand)?, max_snap);
+    let (supply, dropped_s) = snap_places_indexed(&idx, read_places(&supply)?, max_snap);
     warn_dropped("demand", &dropped_d);
     warn_dropped("supply", &dropped_s);
     if demand.is_empty() || supply.is_empty() {
