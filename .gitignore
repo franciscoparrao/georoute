@@ -13,3 +13,5 @@ Cargo.lock.bak
 
 # OSRM build artifacts
 /data/santiago.osrm*
+/data/santiago_dist*
+/data/car_distance.lua

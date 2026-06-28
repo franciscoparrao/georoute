@@ -16,7 +16,7 @@ Smelt, Anvil, Cantus, Criterium).
 | Capability | Command | Notes |
 |---|---|---|
 | OSM PBF → routable graph | `build` | CSR graph, car/foot profiles, turn restrictions |
-| Fastest path A→B | `route` | Dijkstra or A* (haversine heuristic), turn-aware |
+| Fastest/shortest path A→B | `route` | Dijkstra or A*, turn-aware, edge-snapped, `--metric time\|distance` |
 | Isochrones | `isochrone` | reachability polygons per time cutoff |
 | Origin–destination matrix | `matrix` | parallel one-to-all (Rayon) |
 | Spatial accessibility (2SFCA) | `access` | two-step floating catchment area |
@@ -93,11 +93,11 @@ same graph answers "fastest" and "how far" queries.
 - **v0.1 (done):** PBF parser, Dijkstra/A* + profiles, isochrones, OD matrix, 2SFCA.
 - **Validated** against OSRM on Santiago — see [PARITY.md](PARITY.md) (median
   distance error 0.45 %).
-- **v0.2 (in progress):** turn restrictions (done) and spatial index + edge
-  snapping (done — ~700× faster snapping, p90 parity error 11→7 %). Next:
-  Contraction Hierarchies for continental scale; distance-weighted mode;
-  concave-hull (alpha-shape) isochrones; GTFS public transport; Gaussian-decay
-  2SFCA (E2SFCA); PyO3 + WASM targets.
+- **v0.2 (in progress):** turn restrictions, spatial index + edge snapping, and
+  distance-weighted mode — all done. Pure-topology parity vs OSRM is now **0.14 %
+  median** (both minimizing distance). Next: Contraction Hierarchies for
+  continental scale; concave-hull (alpha-shape) isochrones; GTFS public
+  transport; Gaussian-decay 2SFCA (E2SFCA); PyO3 + WASM targets.
 - **Validation:** cross-check times/routes against **OSRM** on a bounded area
   before optimizing.
 

@@ -26,8 +26,11 @@ salud, admisión) y equidad en Chile.
 - [x] (v0.2) Spatial index (grilla) + edge snapping (`index.rs`, `algo/snap.rs`):
       snap a arista con proyección, ruteo mid-edge multi-source/target. ~700× más
       rápido que el escaneo O(n); paridad OSRM p90 11→7%, ±5% 48→52/58.
-- [ ] (v0.2) Contraction Hierarchies para escala; distance-weighted mode;
-      transporte público (GTFS); concave-hull isócronas; PyO3 + WASM.
+- [x] (v0.2) Distance-weighted mode (`--metric time|distance`, `algo/snap.rs::Metric`):
+      ruteo por largo; habilita paridad de topología pura vs OSRM = 0.14% mediano,
+      p90 1.9% (ambos minimizan distancia, sin factor velocidad).
+- [ ] (v0.2) Contraction Hierarchies para escala; transporte público (GTFS);
+      concave-hull isócronas; PyO3 + WASM.
 
 ## Arquitectura tentativa
 - `georoute-core`: grafo, algoritmos de caminos, isócronas.

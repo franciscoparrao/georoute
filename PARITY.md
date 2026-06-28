@@ -46,6 +46,31 @@ than the previous O(n) vertex scan (25 ms → 35 µs per query on 737k nodes;
 335 ms one-time index build). The residual max ~23 % is a couple of routes where
 the speed/length objective genuinely picks a different road.
 
+## Pure-topology parity (both engines minimize distance)
+
+The time-weighted comparison above conflates two things: network topology and
+the speed profile. Making *both* engines minimize **distance** removes the
+profile entirely, so the residual gap is pure network + snapping. OSRM is
+re-extracted with a distance-weighted profile (`car.lua` with
+`weight_name = 'distance'`, served on :5001); georoute uses `--metric distance`.
+Run `python3 scripts/osrm_parity_distance.py 60`.
+
+| Metric (|geo − OSRM| / OSRM) | time-weighted | **distance-weighted** |
+|---|---|---|
+| Distance — median abs error | 0.34 % | **0.139 %** |
+| Distance — mean abs error | 2.00 % | **0.81 %** |
+| Distance — p90 abs | 6.7 % | **1.87 %** |
+| Distance — within ±1 % | — | 46 / 58 |
+| Distance — within ±2 % | — | **53 / 58** |
+| Distance — max abs | 23.2 % | 9.9 % |
+
+Reference route (distance-optimal): georoute **23.21 km** vs OSRM **23.17 km**
+(40 m). With the objective held equal, georoute reproduces OSRM's shortest paths
+to a **0.14 % median** and p90 under 2 % — strong evidence the graph and search
+are equivalent to the reference engine. This also confirms the earlier tail was
+the speed profile, not a routing defect. The handful of ~10 % outliers trace to
+`via`-way restrictions (skipped) and richer access-tag handling in `car.lua`.
+
 ## Interpretation
 
 - **Topology/shortest-path logic is correct.** For the majority of pairs the
@@ -73,9 +98,9 @@ the speed/length objective genuinely picks a different road.
    index (`index.rs`) snaps to the nearest road *segment* with projection, and
    `route_snapped` (`algo/snap.rs`) routes from the projected point with
    multi-source/multi-target partial-edge costs. ~700× faster snapping, too.
-3. A **distance-weighted mode** would allow a pure topology comparison (same
-   objective on both engines), isolating network parity from profile effects.
-   This is the main remaining lever on the residual tail.
+3. ~~**Distance-weighted mode**~~ — **done.** `--metric distance` routes by
+   length; the pure-topology comparison above isolates network parity from the
+   profile and confirms 0.14 % median agreement with OSRM.
 
 ## Running OSRM locally
 

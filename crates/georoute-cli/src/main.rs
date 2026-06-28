@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
 use georoute_core::accessibility::{od_matrix, snap_places_indexed, two_sfca};
-use georoute_core::algo::route_snapped;
+use georoute_core::algo::{Metric, route_snapped};
 use georoute_core::index::SpatialIndex;
 use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
 use georoute_core::{Graph, Profile, path_to_geojson};
@@ -52,6 +52,9 @@ enum Command {
         /// Ignore turn restrictions even if the graph carries them.
         #[arg(long)]
         ignore_turns: bool,
+        /// Optimize for "time" (fastest) or "distance" (shortest).
+        #[arg(long, default_value = "time")]
+        metric: String,
     },
     /// Isochrone polygons reachable within the given minute cutoffs.
     Isochrone {
@@ -97,8 +100,8 @@ enum Command {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Build { input, profile, output } => cmd_build(input, &profile, output),
-        Command::Route { graph, from, to, algo, ignore_turns } => {
-            cmd_route(graph, &from, &to, &algo, ignore_turns)
+        Command::Route { graph, from, to, algo, ignore_turns, metric } => {
+            cmd_route(graph, &from, &to, &algo, ignore_turns, &metric)
         }
         Command::Isochrone { graph, from, minutes } => cmd_isochrone(graph, &from, &minutes),
         Command::Matrix { graph, origins, destinations } => {
@@ -123,7 +126,14 @@ fn cmd_build(input: PathBuf, profile: &str, output: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn cmd_route(graph: PathBuf, from: &str, to: &str, algo: &str, ignore_turns: bool) -> Result<()> {
+fn cmd_route(
+    graph: PathBuf,
+    from: &str,
+    to: &str,
+    algo: &str,
+    ignore_turns: bool,
+    metric: &str,
+) -> Result<()> {
     let g = load_graph(&graph)?;
     let idx = SpatialIndex::build(&g);
     let origin = idx
@@ -137,9 +147,14 @@ fn cmd_route(graph: PathBuf, from: &str, to: &str, algo: &str, ignore_turns: boo
         "dijkstra" => false,
         other => bail!("unknown algo '{other}' (use astar or dijkstra)"),
     };
+    let metric = match metric {
+        "time" | "fastest" => Metric::Time,
+        "distance" | "shortest" => Metric::Distance,
+        other => bail!("unknown metric '{other}' (use time or distance)"),
+    };
     // Honor turn restrictions when the graph carries them, unless disabled.
     let turns = g.has_restrictions() && !ignore_turns;
-    let path = route_snapped(&g, &idx, &origin, &dest, use_heuristic, turns)
+    let path = route_snapped(&g, &idx, &origin, &dest, use_heuristic, turns, metric)
         .ok_or_else(|| anyhow!("no route found between the given points"))?;
     eprintln!(
         "{:.1} min, {:.0} m{} (snapped {:.0}+{:.0} m to road)",
