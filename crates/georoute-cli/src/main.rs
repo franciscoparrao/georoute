@@ -14,7 +14,7 @@ use georoute_core::algo::{Metric, route_snapped};
 use georoute_core::ch::{Ch, ChScratch, StoredCh, TurnCh};
 use georoute_core::index::SpatialIndex;
 use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
-use georoute_core::{Graph, Profile, path_to_geojson};
+use georoute_core::{Graph, Profile, endpoint_node, path_from_nodes, path_to_geojson};
 
 #[derive(Parser)]
 #[command(name = "georoute", version, about = "Routing & accessibility over OSM networks")]
@@ -335,35 +335,6 @@ fn parse_metric(metric: &str) -> Result<Metric> {
         "distance" | "shortest" => Ok(Metric::Distance),
         other => bail!("unknown metric '{other}' (use time or distance)"),
     }
-}
-
-/// Endpoint node of a snap's segment closer to the projection.
-fn endpoint_node(idx: &SpatialIndex, snap: &georoute_core::index::Snap) -> u32 {
-    let seg = idx.segment(snap.seg);
-    if snap.t <= 0.5 { seg.u } else { seg.v }
-}
-
-/// Build a [`Path`]-equivalent GeoJSON-ready route from a CH node sequence,
-/// summing true time and length and attaching the snapped endpoints.
-fn path_from_nodes(
-    g: &Graph,
-    origin: &georoute_core::index::Snap,
-    dest: &georoute_core::index::Snap,
-    nodes: &[u32],
-) -> georoute_core::algo::Path {
-    let mut time = 0.0;
-    let mut length = 0.0;
-    for w in nodes.windows(2) {
-        if let Some(e) = g.neighbors(w[0]).find(|e| e.to == w[1]) {
-            time += e.time_s as f64;
-            length += e.length_m as f64;
-        }
-    }
-    let mut geom = Vec::with_capacity(nodes.len() + 2);
-    geom.push(origin.point);
-    geom.extend(nodes.iter().map(|&n| g.coord(n)));
-    geom.push(dest.point);
-    georoute_core::algo::Path { time_s: time, length_m: length, nodes: nodes.to_vec(), geom }
 }
 
 fn snap(g: &Graph, coord: [f64; 2]) -> Result<u32> {

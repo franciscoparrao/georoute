@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/georoute-core",
     "crates/georoute-cli",
+    "crates/georoute-server",
 ]
 
 [workspace.package]
@@ -35,6 +36,10 @@ osmpbf = "0.3"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
+
+# HTTP server
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 
 [profile.release]
 lto = true

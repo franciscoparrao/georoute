@@ -43,7 +43,10 @@ salud, admisión) y equidad en Chile.
 
 ## Arquitectura tentativa
 - `georoute-core`: grafo, algoritmos de caminos, isócronas.
-- Targets: native (Rayon para OD masivo) + Python (PyO3) + CLI + WASM.
+- `georoute-cli`: binario `georoute` (build/route/isochrone/matrix/access/ch).
+- `georoute-server`: binario HTTP (axum) que precarga grafo+CH y sirve JSON
+  (/route /isochrone /matrix /access /health). Pool de ChScratch para concurrencia.
+- Targets pendientes: Python (PyO3) + WASM.
 - Salidas vectoriales/raster integrables con SurtGIS.
 
 ## Validación / paridad numérica

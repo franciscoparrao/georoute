@@ -296,6 +296,17 @@ georoute access <span class="o">-g</span> comuna.grt <span class="o">--demand</s
 <span class="c"># 5. (opcional) Contraction Hierarchies → consultas ~180× más rápidas</span>
 georoute ch <span class="o">-g</span> comuna.grt <span class="o">--metric</span> time <span class="o">-o</span> comuna.chg
 georoute route <span class="o">-g</span> comuna.grt <span class="o">--ch</span> comuna.chg <span class="o">--from</span> ... <span class="o">--to</span> ...</pre>
+
+    <h3>Servicio HTTP</h3>
+    <p>Para integrarlo a webs (SvelteKit) o pipelines, <code>georoute-server</code>
+    precarga el grafo y el CH una sola vez y responde por JSON — aquí el
+    preprocesamiento rinde de verdad: sub-milisegundo por consulta. Todo offline,
+    sin contactar ninguna API externa de ruteo.</p>
+<pre>georoute-server comuna.grt <span class="o">--ch</span> comuna.chg <span class="o">--bind</span> 127.0.0.1:8080
+
+<span class="c"># GET /route · /isochrone   ·   POST /matrix · /access · GET /health</span>
+curl <span class="g">"localhost:8080/route?from=-70.65,-33.44&amp;to=-70.60,-33.40&amp;ch=true"</span>
+curl <span class="g">"localhost:8080/isochrone?from=-70.65,-33.44&amp;minutes=10,20,30"</span></pre>
   </div>
 </section>
 
@@ -315,6 +326,7 @@ georoute route <span class="o">-g</span> comuna.grt <span class="o">--ch</span> 
       <span class="pill ok">✓ Modo distancia/tiempo</span>
       <span class="pill ok">✓ Contraction Hierarchies</span>
       <span class="pill ok">✓ CH turn-aware</span>
+      <span class="pill ok">✓ Servidor HTTP (JSON)</span>
       <span class="pill ok">✓ Paridad OSRM validada</span>
     </p>
   </div>

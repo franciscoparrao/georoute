@@ -1,0 +1,21 @@
+[package]
+name = "georoute-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "HTTP server for georoute: preloads the graph/CH once and serves route, isochrone, matrix and accessibility queries"
+
+[[bin]]
+name = "georoute-server"
+path = "src/main.rs"
+
+[dependencies]
+georoute-core.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+anyhow.workspace = true

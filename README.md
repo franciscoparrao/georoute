@@ -58,6 +58,26 @@ hierarchy that honors restrictions. The turn-aware CH is exact but heavy
 server/batch use where the load amortizes over many queries, not one-shot CLI
 calls. Omit `--ch` for an always-correct turn-aware search without preprocessing.
 
+## HTTP server
+
+`georoute-server` loads the graph (and optional CH) once and answers queries
+over JSON — this is where CH pays off (load the heavy data once, answer in
+sub-millisecond).
+
+```bash
+georoute-server area-car.grt --ch area-car.chg --bind 127.0.0.1:8080
+
+curl "localhost:8080/health"
+curl "localhost:8080/route?from=-70.65,-33.44&to=-70.60,-33.40&ch=true"
+curl "localhost:8080/isochrone?from=-70.65,-33.44&minutes=10,20,30"
+curl -X POST localhost:8080/matrix -d '{"origins":[[-70.65,-33.44]],"destinations":[[-70.60,-33.40]]}'
+curl -X POST localhost:8080/access -d '{"demand":[[-70.65,-33.44,400000]],"supply":[[-70.60,-33.40,500]],"minutes":30}'
+```
+
+Routing scratch buffers are pooled, so concurrent requests don't reallocate the
+O(n) search arrays. The server is offline and self-contained — no external
+routing API is contacted.
+
 CSV inputs are `id,lon,lat[,value]` with an optional header; `value` is
 population for demand points and capacity for supply points.
 
@@ -95,6 +115,7 @@ crates/
       isochrone.rs      # reachability polygons → GeoJSON
       accessibility.rs  # OD matrix + 2SFCA
   georoute-cli/         # `georoute` binary
+  georoute-server/      # `georoute-server` HTTP binary (axum)
 ```
 
 Edges carry both **travel time** (the routing weight) and **length**, so the

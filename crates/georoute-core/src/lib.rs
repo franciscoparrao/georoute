@@ -33,6 +33,33 @@ pub use graph::Graph;
 pub use profile::Profile;
 
 use algo::Path;
+use index::{Snap, SpatialIndex};
+
+/// Endpoint node of a snap's segment closer to the projection — the node a
+/// node-based query should start/end at.
+pub fn endpoint_node(idx: &SpatialIndex, snap: &Snap) -> u32 {
+    let seg = idx.segment(snap.seg);
+    if snap.t <= 0.5 { seg.u } else { seg.v }
+}
+
+/// Build a routed [`Path`] from a sequence of graph nodes, summing the true
+/// time and length and attaching the snapped origin/destination points to the
+/// geometry. Used to turn a CH node path into a reportable route.
+pub fn path_from_nodes(g: &Graph, origin: &Snap, dest: &Snap, nodes: &[u32]) -> Path {
+    let mut time = 0.0;
+    let mut length = 0.0;
+    for w in nodes.windows(2) {
+        if let Some(e) = g.neighbors(w[0]).find(|e| e.to == w[1]) {
+            time += e.time_s as f64;
+            length += e.length_m as f64;
+        }
+    }
+    let mut geom = Vec::with_capacity(nodes.len() + 2);
+    geom.push(origin.point);
+    geom.extend(nodes.iter().map(|&n| g.coord(n)));
+    geom.push(dest.point);
+    Path { time_s: time, length_m: length, nodes: nodes.to_vec(), geom }
+}
 
 /// Render a routed [`Path`] as a GeoJSON `Feature` with a `LineString`
 /// geometry and `time_s` / `length_m` properties.
