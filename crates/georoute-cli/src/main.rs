@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 
 use georoute_core::accessibility::{od_matrix, snap_places_indexed, two_sfca};
 use georoute_core::algo::{Metric, route_snapped};
+use georoute_core::ch::{Ch, ChScratch};
 use georoute_core::index::SpatialIndex;
 use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
 use georoute_core::{Graph, Profile, path_to_geojson};
@@ -55,6 +56,22 @@ enum Command {
         /// Optimize for "time" (fastest) or "distance" (shortest).
         #[arg(long, default_value = "time")]
         metric: String,
+        /// Use a prebuilt contraction hierarchy (.chg) for fast queries.
+        /// Note: CH is turn-agnostic and uses the metric it was built with.
+        #[arg(long)]
+        ch: Option<PathBuf>,
+    },
+    /// Preprocess a contraction hierarchy for fast routing.
+    Ch {
+        /// Graph file from `build`.
+        #[arg(short, long)]
+        graph: PathBuf,
+        /// Metric to optimize: time or distance.
+        #[arg(long, default_value = "time")]
+        metric: String,
+        /// Output CH file (.chg).
+        #[arg(short, long)]
+        output: PathBuf,
     },
     /// Isochrone polygons reachable within the given minute cutoffs.
     Isochrone {
@@ -100,9 +117,10 @@ enum Command {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Build { input, profile, output } => cmd_build(input, &profile, output),
-        Command::Route { graph, from, to, algo, ignore_turns, metric } => {
-            cmd_route(graph, &from, &to, &algo, ignore_turns, &metric)
+        Command::Route { graph, from, to, algo, ignore_turns, metric, ch } => {
+            cmd_route(graph, &from, &to, &algo, ignore_turns, &metric, ch)
         }
+        Command::Ch { graph, metric, output } => cmd_ch(graph, &metric, output),
         Command::Isochrone { graph, from, minutes } => cmd_isochrone(graph, &from, &minutes),
         Command::Matrix { graph, origins, destinations } => {
             cmd_matrix(graph, origins, destinations)
@@ -126,6 +144,7 @@ fn cmd_build(input: PathBuf, profile: &str, output: PathBuf) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_route(
     graph: PathBuf,
     from: &str,
@@ -133,6 +152,7 @@ fn cmd_route(
     algo: &str,
     ignore_turns: bool,
     metric: &str,
+    ch: Option<PathBuf>,
 ) -> Result<()> {
     let g = load_graph(&graph)?;
     let idx = SpatialIndex::build(&g);
@@ -142,15 +162,35 @@ fn cmd_route(
     let dest = idx
         .snap(parse_coord(to)?)
         .ok_or_else(|| anyhow!("destination is not near any road"))?;
+    let metric = parse_metric(metric)?;
+
+    // CH path: turn-agnostic but very fast. Snap to the nearest segment
+    // endpoints and query the hierarchy.
+    if let Some(ch_path) = ch {
+        let bytes = fs::read(&ch_path).with_context(|| format!("reading {}", ch_path.display()))?;
+        let ch = Ch::from_bytes(&bytes).map_err(|e| anyhow!("deserialize CH: {e}"))?;
+        let s = endpoint_node(&idx, &origin);
+        let d = endpoint_node(&idx, &dest);
+        let mut scratch = ChScratch::new(g.num_nodes());
+        let (_w, nodes) = ch
+            .query(&mut scratch, s, d)
+            .ok_or_else(|| anyhow!("no route found between the given points"))?;
+        let path = path_from_nodes(&g, &origin, &dest, &nodes);
+        eprintln!(
+            "{:.1} min, {:.0} m (CH, turn-agnostic, snapped {:.0}+{:.0} m)",
+            path.time_s / 60.0,
+            path.length_m,
+            origin.dist_m,
+            dest.dist_m
+        );
+        println!("{}", path_to_geojson(&g, &path));
+        return Ok(());
+    }
+
     let use_heuristic = match algo {
         "astar" => true,
         "dijkstra" => false,
         other => bail!("unknown algo '{other}' (use astar or dijkstra)"),
-    };
-    let metric = match metric {
-        "time" | "fastest" => Metric::Time,
-        "distance" | "shortest" => Metric::Distance,
-        other => bail!("unknown metric '{other}' (use time or distance)"),
     };
     // Honor turn restrictions when the graph carries them, unless disabled.
     let turns = g.has_restrictions() && !ignore_turns;
@@ -165,6 +205,19 @@ fn cmd_route(
         dest.dist_m
     );
     println!("{}", path_to_geojson(&g, &path));
+    Ok(())
+}
+
+fn cmd_ch(graph: PathBuf, metric: &str, output: PathBuf) -> Result<()> {
+    let g = load_graph(&graph)?;
+    let metric = parse_metric(metric)?;
+    eprintln!("Building contraction hierarchy ({:?})... this can take minutes.", metric);
+    let t = std::time::Instant::now();
+    let ch = Ch::build(&g, metric);
+    eprintln!("  {} shortcuts in {:.1?}", ch.num_shortcuts(), t.elapsed());
+    let bytes = ch.to_bytes().map_err(|e| anyhow!("serialize CH: {e}"))?;
+    fs::write(&output, &bytes).with_context(|| format!("writing {}", output.display()))?;
+    eprintln!("Wrote {} ({:.1} MB)", output.display(), bytes.len() as f64 / 1e6);
     Ok(())
 }
 
@@ -247,6 +300,43 @@ fn cmd_access(
 fn load_graph(path: &PathBuf) -> Result<Graph> {
     let bytes = fs::read(path).with_context(|| format!("reading graph {}", path.display()))?;
     Graph::from_bytes(&bytes).map_err(|e| anyhow!("deserialize graph: {e}"))
+}
+
+fn parse_metric(metric: &str) -> Result<Metric> {
+    match metric {
+        "time" | "fastest" => Ok(Metric::Time),
+        "distance" | "shortest" => Ok(Metric::Distance),
+        other => bail!("unknown metric '{other}' (use time or distance)"),
+    }
+}
+
+/// Endpoint node of a snap's segment closer to the projection.
+fn endpoint_node(idx: &SpatialIndex, snap: &georoute_core::index::Snap) -> u32 {
+    let seg = idx.segment(snap.seg);
+    if snap.t <= 0.5 { seg.u } else { seg.v }
+}
+
+/// Build a [`Path`]-equivalent GeoJSON-ready route from a CH node sequence,
+/// summing true time and length and attaching the snapped endpoints.
+fn path_from_nodes(
+    g: &Graph,
+    origin: &georoute_core::index::Snap,
+    dest: &georoute_core::index::Snap,
+    nodes: &[u32],
+) -> georoute_core::algo::Path {
+    let mut time = 0.0;
+    let mut length = 0.0;
+    for w in nodes.windows(2) {
+        if let Some(e) = g.neighbors(w[0]).find(|e| e.to == w[1]) {
+            time += e.time_s as f64;
+            length += e.length_m as f64;
+        }
+    }
+    let mut geom = Vec::with_capacity(nodes.len() + 2);
+    geom.push(origin.point);
+    geom.extend(nodes.iter().map(|&n| g.coord(n)));
+    geom.push(dest.point);
+    georoute_core::algo::Path { time_s: time, length_m: length, nodes: nodes.to_vec(), geom }
 }
 
 fn snap(g: &Graph, coord: [f64; 2]) -> Result<u32> {

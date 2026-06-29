@@ -38,7 +38,7 @@ pub enum Metric {
 impl Metric {
     /// Edge weight under this metric.
     #[inline]
-    fn weight(self, time_s: f32, len_m: f32) -> f64 {
+    pub(crate) fn weight(self, time_s: f32, len_m: f32) -> f64 {
         match self {
             Metric::Time => time_s as f64,
             Metric::Distance => len_m as f64,

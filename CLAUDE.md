@@ -29,8 +29,12 @@ salud, admisión) y equidad en Chile.
 - [x] (v0.2) Distance-weighted mode (`--metric time|distance`, `algo/snap.rs::Metric`):
       ruteo por largo; habilita paridad de topología pura vs OSRM = 0.14% mediano,
       p90 1.9% (ambos minimizan distancia, sin factor velocidad).
-- [ ] (v0.2) Contraction Hierarchies para escala; transporte público (GTFS);
-      concave-hull isócronas; PyO3 + WASM.
+- [x] (v0.2) Contraction Hierarchies (`ch.rs`): contracción con witness search +
+      orden lazy por edge-difference, query bidireccional, unpacking de shortcuts.
+      Santiago: 182× más rápido que Dijkstra (93ms→0.5ms), 500/500 correctos vs
+      Dijkstra. CLI `ch` (build+save .chg) y `route --ch`. CH es turn-agnostic.
+- [ ] (v0.2) Turn-aware (edge-based) CH; transporte público (GTFS);
+      concave-hull isócronas; PyO3 + WASM. Mejorar orden de contracción (+98% edges).
 
 ## Arquitectura tentativa
 - `georoute-core`: grafo, algoritmos de caminos, isócronas.

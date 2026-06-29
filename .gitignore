@@ -4,6 +4,7 @@ Cargo.lock.bak
 
 # Build artifacts and data caches
 *.grt
+*.chg
 /data/*.osm.pbf
 
 # Generated outputs (keep the small input sample CSVs)
