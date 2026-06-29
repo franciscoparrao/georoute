@@ -33,8 +33,13 @@ salud, admisión) y equidad en Chile.
       orden lazy por edge-difference, query bidireccional, unpacking de shortcuts.
       Santiago: 182× más rápido que Dijkstra (93ms→0.5ms), 500/500 correctos vs
       Dijkstra. CLI `ch` (build+save .chg) y `route --ch`. CH es turn-agnostic.
-- [ ] (v0.2) Turn-aware (edge-based) CH; transporte público (GTFS);
-      concave-hull isócronas; PyO3 + WASM. Mejorar orden de contracción (+98% edges).
+- [x] (v0.2) Turn-aware CH (edge-based, `ch.rs::TurnCh`): grafo expandido
+      (nodo=arista dirigida, transición=giro permitido) + reuso de Ch node-based.
+      Validado vs route_snapped turn-aware (test diferencial con restricción).
+      CLI `ch --turns` y `route --ch` auto-detecta (StoredCh enum). Bug encontrado
+      y corregido en turn_search: no chequeaba nodo-semilla como destino.
+- [ ] (v0.2) Transporte público (GTFS); concave-hull isócronas; E2SFCA;
+      PyO3 + WASM. Mejorar orden de contracción (+98% edges); via-way restrictions.
 
 ## Arquitectura tentativa
 - `georoute-core`: grafo, algoritmos de caminos, isócronas.

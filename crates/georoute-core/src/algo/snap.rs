@@ -27,7 +27,7 @@ use crate::graph::Graph;
 use crate::index::{Snap, SpatialIndex};
 
 /// Quantity to minimize when routing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Metric {
     /// Fastest route (minimize travel time).
     Time,
@@ -298,9 +298,18 @@ fn turn_search(
     let mut pred = vec![u32::MAX; m];
     let mut seed_node_of = HashMap::new();
     let mut heap = BinaryHeap::new();
+    let mut best = f64::INFINITY;
+    // A seed node may itself be the destination endpoint (origin and dest share
+    // a junction): record that before expanding any edges.
+    let mut best_seed = u32::MAX;
     // Seed: depart each seed node in every direction (first turn unconstrained).
     for e in seeds {
         let base = seed_cost(e);
+        if let Some(&off) = tgt.get(&e.0)
+            && base + off < best {
+                best = base + off;
+                best_seed = e.0;
+            }
         for f in g.out_edges(e.0) {
             let nc = base + edge_w(f);
             if nc < dist[f] {
@@ -312,7 +321,6 @@ fn turn_search(
         }
     }
 
-    let mut best = f64::INFINITY;
     let mut best_edge = u32::MAX;
     while let Some(St { cost, id: edge, .. }) = heap.pop() {
         let edge = edge as usize;
@@ -341,6 +349,10 @@ fn turn_search(
                 heap.push(St { key: nc + h(g.edge_target(f)), cost: nc, id: f as u32 });
             }
         }
+    }
+    // The destination was a seed node itself — a one-node route.
+    if best_seed != u32::MAX && best_edge == u32::MAX {
+        return Some(SearchOut { nodes: vec![best_seed], seed_node: best_seed, target_node: best_seed });
     }
     if best_edge == u32::MAX {
         return None;

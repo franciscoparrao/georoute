@@ -17,7 +17,7 @@ Smelt, Anvil, Cantus, Criterium).
 |---|---|---|
 | OSM PBF → routable graph | `build` | CSR graph, car/foot profiles, turn restrictions |
 | Fastest/shortest path A→B | `route` | Dijkstra or A*, turn-aware, edge-snapped, `--metric time\|distance` |
-| Contraction Hierarchies | `ch` | preprocess for ~180× faster queries |
+| Contraction Hierarchies | `ch` | preprocess for ~180× faster queries (`--turns` for turn-aware) |
 | Isochrones | `isochrone` | reachability polygons per time cutoff |
 | Origin–destination matrix | `matrix` | parallel one-to-all (Rayon) |
 | Spatial accessibility (2SFCA) | `access` | two-step floating catchment area |
@@ -103,11 +103,14 @@ same graph answers "fastest" and "how far" queries.
 - **Validated** against OSRM on Santiago — see [PARITY.md](PARITY.md) (median
   distance error 0.45 %).
 - **v0.2 (in progress):** turn restrictions, spatial index + edge snapping,
-  distance-weighted mode, and **Contraction Hierarchies** — all done. Parity vs
-  OSRM is **0.14 % median** (pure topology); CH gives **~180× faster** queries
-  (Santiago: 93 ms → 0.5 ms, exact vs Dijkstra). Next: turn-aware (edge-based)
-  CH; concave-hull (alpha-shape) isochrones; GTFS public transport;
-  Gaussian-decay 2SFCA (E2SFCA); PyO3 + WASM targets.
+  distance-weighted mode, **Contraction Hierarchies** (node-based and turn-aware)
+  — all done. Parity vs OSRM is **0.14 % median** (pure topology); CH gives
+  **~180× faster** queries (Santiago: 93 ms → 0.5 ms, exact vs Dijkstra). Next:
+  concave-hull (alpha-shape) isochrones; GTFS public transport; Gaussian-decay
+  2SFCA (E2SFCA); PyO3 + WASM targets.
+
+A standalone overview (engine detail, applications, roadmap) lives in
+[`docs/georoute.html`](docs/georoute.html).
 
 ## Performance (Santiago, 737k nodes / 1.37M edges)
 

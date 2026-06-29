@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 
 use georoute_core::accessibility::{od_matrix, snap_places_indexed, two_sfca};
 use georoute_core::algo::{Metric, route_snapped};
-use georoute_core::ch::{Ch, ChScratch};
+use georoute_core::ch::{Ch, ChScratch, StoredCh, TurnCh};
 use georoute_core::index::SpatialIndex;
 use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
 use georoute_core::{Graph, Profile, path_to_geojson};
@@ -69,6 +69,10 @@ enum Command {
         /// Metric to optimize: time or distance.
         #[arg(long, default_value = "time")]
         metric: String,
+        /// Build a turn-aware (edge-based) hierarchy that honors turn
+        /// restrictions. Larger and slower to build than the node-based default.
+        #[arg(long)]
+        turns: bool,
         /// Output CH file (.chg).
         #[arg(short, long)]
         output: PathBuf,
@@ -120,7 +124,7 @@ fn main() -> Result<()> {
         Command::Route { graph, from, to, algo, ignore_turns, metric, ch } => {
             cmd_route(graph, &from, &to, &algo, ignore_turns, &metric, ch)
         }
-        Command::Ch { graph, metric, output } => cmd_ch(graph, &metric, output),
+        Command::Ch { graph, metric, turns, output } => cmd_ch(graph, &metric, turns, output),
         Command::Isochrone { graph, from, minutes } => cmd_isochrone(graph, &from, &minutes),
         Command::Matrix { graph, origins, destinations } => {
             cmd_matrix(graph, origins, destinations)
@@ -164,22 +168,34 @@ fn cmd_route(
         .ok_or_else(|| anyhow!("destination is not near any road"))?;
     let metric = parse_metric(metric)?;
 
-    // CH path: turn-agnostic but very fast. Snap to the nearest segment
-    // endpoints and query the hierarchy.
+    // CH path: very fast. The node-based hierarchy is turn-agnostic; the
+    // turn-aware one honors restrictions. Snap to road segments and query.
     if let Some(ch_path) = ch {
         let bytes = fs::read(&ch_path).with_context(|| format!("reading {}", ch_path.display()))?;
-        let ch = Ch::from_bytes(&bytes).map_err(|e| anyhow!("deserialize CH: {e}"))?;
-        let s = endpoint_node(&idx, &origin);
-        let d = endpoint_node(&idx, &dest);
-        let mut scratch = ChScratch::new(g.num_nodes());
-        let (_w, nodes) = ch
-            .query(&mut scratch, s, d)
-            .ok_or_else(|| anyhow!("no route found between the given points"))?;
-        let path = path_from_nodes(&g, &origin, &dest, &nodes);
+        let stored = StoredCh::from_bytes(&bytes).map_err(|e| anyhow!("deserialize CH: {e}"))?;
+        let (path, label) = match stored {
+            StoredCh::Node(ch) => {
+                let s = endpoint_node(&idx, &origin);
+                let d = endpoint_node(&idx, &dest);
+                let mut scratch = ChScratch::new(g.num_nodes());
+                let (_w, nodes) = ch
+                    .query(&mut scratch, s, d)
+                    .ok_or_else(|| anyhow!("no route found between the given points"))?;
+                (path_from_nodes(&g, &origin, &dest, &nodes), "CH, turn-agnostic")
+            }
+            StoredCh::Turn(tch) => {
+                let mut scratch = ChScratch::new(g.num_edges());
+                let path = tch
+                    .route(&g, &idx, &mut scratch, &origin, &dest)
+                    .ok_or_else(|| anyhow!("no route found between the given points"))?;
+                (path, "CH, turn-aware")
+            }
+        };
         eprintln!(
-            "{:.1} min, {:.0} m (CH, turn-agnostic, snapped {:.0}+{:.0} m)",
+            "{:.1} min, {:.0} m ({}, snapped {:.0}+{:.0} m)",
             path.time_s / 60.0,
             path.length_m,
+            label,
             origin.dist_m,
             dest.dist_m
         );
@@ -208,14 +224,25 @@ fn cmd_route(
     Ok(())
 }
 
-fn cmd_ch(graph: PathBuf, metric: &str, output: PathBuf) -> Result<()> {
+fn cmd_ch(graph: PathBuf, metric: &str, turns: bool, output: PathBuf) -> Result<()> {
     let g = load_graph(&graph)?;
     let metric = parse_metric(metric)?;
-    eprintln!("Building contraction hierarchy ({:?})... this can take minutes.", metric);
+    let kind = if turns { "turn-aware" } else { "node-based" };
+    eprintln!("Building {kind} contraction hierarchy ({metric:?})... this can take minutes.");
+    if turns && !g.has_restrictions() {
+        eprintln!("  note: graph has no turn restrictions; a node-based CH would be smaller.");
+    }
     let t = std::time::Instant::now();
-    let ch = Ch::build(&g, metric);
-    eprintln!("  {} shortcuts in {:.1?}", ch.num_shortcuts(), t.elapsed());
-    let bytes = ch.to_bytes().map_err(|e| anyhow!("serialize CH: {e}"))?;
+    let stored = if turns {
+        let tch = TurnCh::build(&g, metric);
+        eprintln!("  {} shortcuts in {:.1?}", tch.num_shortcuts(), t.elapsed());
+        StoredCh::Turn(tch)
+    } else {
+        let ch = Ch::build(&g, metric);
+        eprintln!("  {} shortcuts in {:.1?}", ch.num_shortcuts(), t.elapsed());
+        StoredCh::Node(ch)
+    };
+    let bytes = stored.to_bytes().map_err(|e| anyhow!("serialize CH: {e}"))?;
     fs::write(&output, &bytes).with_context(|| format!("writing {}", output.display()))?;
     eprintln!("Wrote {} ({:.1} MB)", output.display(), bytes.len() as f64 / 1e6);
     Ok(())

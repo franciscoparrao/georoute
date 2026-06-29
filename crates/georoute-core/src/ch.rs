@@ -507,6 +507,180 @@ impl Ord for OrdF {
     }
 }
 
+// --- turn-aware (edge-based) CH --------------------------------------------
+
+use crate::algo::Path;
+use crate::graph::RawEdge;
+use crate::index::{Snap, SpatialIndex};
+
+/// Best candidate during a turn-aware snapped query:
+/// `(metric_cost, expanded_node_path, (dep_time, dep_len), (arr_time, arr_len))`.
+type BestRoute = (f64, Vec<u32>, (f64, f64), (f64, f64));
+
+/// Turn-aware contraction hierarchy.
+///
+/// Built over the **edge-expanded** graph: each directed edge of the original
+/// graph becomes a node, and a transition `e=(u→v) → f=(v→w)` exists iff the
+/// turn `way(e) → v → way(f)` is permitted. A standard node-based [`Ch`] over
+/// that expanded graph therefore encodes turn restrictions exactly, at the cost
+/// of a larger graph (|V'| = |E|). Queries snap to the original road segments
+/// and try each (departure-edge, arrival-edge) combination, attaching partial
+/// edge costs just like [`crate::algo::route_snapped`].
+#[derive(Serialize, Deserialize)]
+pub struct TurnCh {
+    ch: Ch,
+    /// Source node of each original directed edge (expanded node → its tail).
+    edge_src: Vec<u32>,
+    metric: Metric,
+}
+
+impl TurnCh {
+    pub fn num_shortcuts(&self) -> usize {
+        self.ch.num_shortcuts()
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
+        bincode::serialize(self)
+    }
+    pub fn from_bytes(bytes: &[u8]) -> Result<TurnCh, bincode::Error> {
+        bincode::deserialize(bytes)
+    }
+
+    /// Build a turn-aware CH from `g` under `metric`.
+    pub fn build(g: &Graph, metric: Metric) -> TurnCh {
+        let e_count = g.num_edges();
+        let mut edge_src = vec![0u32; e_count];
+        for node in 0..g.num_nodes() as u32 {
+            for e in g.out_edges(node) {
+                edge_src[e] = node;
+            }
+        }
+        let restr = g.restrictions();
+        // Expanded graph: node = original edge id; edge = permitted turn.
+        let mut raw: Vec<RawEdge> = Vec::with_capacity(e_count * 2);
+        for e in 0..e_count {
+            let v = g.edge_target(e);
+            let we = g.edge_way(e);
+            for f in g.out_edges(v) {
+                if restr.forbids(v, we, g.edge_way(f)) {
+                    continue;
+                }
+                let w = metric.weight(g.edge_time(f), g.edge_length(f)) as f32;
+                raw.push(RawEdge { from: e as u32, to: f as u32, time_s: w, length_m: w, way: 0 });
+            }
+        }
+        let coords: Vec<[f64; 2]> = (0..e_count).map(|e| g.coord(g.edge_target(e))).collect();
+        let osm_ids: Vec<i64> = (0..e_count as i64).collect();
+        let expanded = Graph::from_edges(coords, osm_ids, raw, "expanded".into());
+        let ch = Ch::build(&expanded, Metric::Time); // weights already baked in
+        TurnCh { ch, edge_src, metric }
+    }
+
+    /// Snapped turn-aware route between two projected points, or `None`.
+    pub fn route(
+        &self,
+        g: &Graph,
+        idx: &SpatialIndex,
+        scratch: &mut ChScratch,
+        origin: &Snap,
+        dest: &Snap,
+    ) -> Option<Path> {
+        let m = self.metric;
+        let cost = |e: usize| m.weight(g.edge_time(e), g.edge_length(e));
+
+        // Same segment: travel directly along it (no junctions in between).
+        if origin.seg == dest.seg {
+            let s = idx.segment(origin.seg);
+            let dt = dest.t - origin.t;
+            let (time, len) = if dt >= 0.0 && s.fwd.is_some() {
+                (dt * s.fwd_time as f64, dt * s.len_m as f64)
+            } else if dt < 0.0 && s.rev.is_some() {
+                (-dt * s.rev_time as f64, -dt * s.len_m as f64)
+            } else {
+                return None;
+            };
+            return Some(Path { time_s: time, length_m: len, nodes: vec![], geom: vec![origin.point, dest.point] });
+        }
+
+        // Departure edges (original) with partial cost out of the origin.
+        let so = idx.segment(origin.seg);
+        let mut deps: Vec<(u32, f64, f64, f64)> = Vec::new(); // (edge, metric, time, len)
+        if let Some(e) = so.fwd {
+            let f = 1.0 - origin.t;
+            deps.push((e, f * cost(e as usize), f * so.fwd_time as f64, f * so.len_m as f64));
+        }
+        if let Some(e) = so.rev {
+            let f = origin.t;
+            deps.push((e, f * cost(e as usize), f * so.rev_time as f64, f * so.len_m as f64));
+        }
+        // Arrival edges (original) with partial cost in to the destination.
+        let sd = idx.segment(dest.seg);
+        let mut arrs: Vec<(u32, f64, f64, f64)> = Vec::new();
+        if let Some(e) = sd.fwd {
+            let f = dest.t;
+            arrs.push((e, f * cost(e as usize), f * sd.fwd_time as f64, f * sd.len_m as f64));
+        }
+        if let Some(e) = sd.rev {
+            let f = 1.0 - dest.t;
+            arrs.push((e, f * cost(e as usize), f * sd.rev_time as f64, f * sd.len_m as f64));
+        }
+
+        // (metric, expanded_nodes, dep(time,len), arr(time,len))
+        let mut best: Option<BestRoute> = None;
+        for &(eo, dep_m, dep_t, dep_l) in &deps {
+            for &(ed, arr_m, arr_t, arr_l) in &arrs {
+                let Some((w, nodes)) = self.ch.query(scratch, eo, ed) else {
+                    continue;
+                };
+                // `w` includes the full cost of the arrival edge `ed`; the
+                // interior cost is `w − cost(ed)`.
+                let total = dep_m + (w - cost(ed as usize)) + arr_m;
+                if best.as_ref().is_none_or(|b| total < b.0) {
+                    best = Some((total, nodes, (dep_t, dep_l), (arr_t, arr_l)));
+                }
+            }
+        }
+
+        let (_total, expanded_nodes, (dep_t, dep_l), (arr_t, arr_l)) = best?;
+        // Map expanded path [e_o, e_1, ..., e_d] → interior original nodes
+        // (targets of all but the last expanded node), then attach partials.
+        let mut time = dep_t + arr_t;
+        let mut length = dep_l + arr_l;
+        let interior: Vec<u32> = if expanded_nodes.len() <= 1 {
+            Vec::new()
+        } else {
+            expanded_nodes[..expanded_nodes.len() - 1].iter().map(|&e| g.edge_target(e as usize)).collect()
+        };
+        for w in interior.windows(2) {
+            if let Some(e) = g.neighbors(w[0]).find(|e| e.to == w[1]) {
+                time += e.time_s as f64;
+                length += e.length_m as f64;
+            }
+        }
+        let mut geom = Vec::with_capacity(interior.len() + 2);
+        geom.push(origin.point);
+        geom.extend(interior.iter().map(|&n| g.coord(n)));
+        geom.push(dest.point);
+        Some(Path { time_s: time, length_m: length, nodes: interior, geom })
+    }
+}
+
+/// Either CH flavor, for a single serialized `.chg` file.
+#[derive(Serialize, Deserialize)]
+pub enum StoredCh {
+    Node(Ch),
+    Turn(TurnCh),
+}
+
+impl StoredCh {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
+        bincode::serialize(self)
+    }
+    pub fn from_bytes(bytes: &[u8]) -> Result<StoredCh, bincode::Error> {
+        bincode::deserialize(bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,6 +715,76 @@ mod tests {
             edges.push(RawEdge { from: a, to: b, time_s: w, length_m: w, way: 0 });
         }
         Graph::from_edges(coords, osm_ids, edges, "rng".into())
+    }
+
+    use crate::algo::route_snapped;
+    use crate::index::SpatialIndex;
+    use crate::restriction::TurnRestrictions;
+
+    /// A 3×3 grid of bidirectional roads, optionally with a turn restriction,
+    /// for validating the turn-aware CH against the reference turn-aware search.
+    fn grid3(restr: TurnRestrictions) -> Graph {
+        let mut coords = Vec::new();
+        let mut osm_ids = Vec::new();
+        for y in 0..3 {
+            for x in 0..3 {
+                coords.push([x as f64, y as f64]);
+                osm_ids.push((y * 3 + x) as i64);
+            }
+        }
+        let id = |x: i32, y: i32| (y * 3 + x) as u32;
+        let mut edges = Vec::new();
+        let mut way = 0u32;
+        let road = |a: u32, b: u32, w: &mut u32, edges: &mut Vec<RawEdge>| {
+            edges.push(RawEdge { from: a, to: b, time_s: 1.0, length_m: 10.0, way: *w });
+            edges.push(RawEdge { from: b, to: a, time_s: 1.0, length_m: 10.0, way: *w });
+            *w += 1;
+        };
+        for y in 0..3 {
+            for x in 0..3 {
+                if x + 1 < 3 {
+                    road(id(x, y), id(x + 1, y), &mut way, &mut edges);
+                }
+                if y + 1 < 3 {
+                    road(id(x, y), id(x, y + 1), &mut way, &mut edges);
+                }
+            }
+        }
+        Graph::from_edges_with(coords, osm_ids, edges, restr, "grid".into())
+    }
+
+    #[test]
+    fn turn_ch_matches_reference_turn_aware_search() {
+        // Forbid a turn at the center node to exercise restriction handling.
+        let mut r = TurnRestrictions::default();
+        r.add_no(4, 0, 0); // arbitrary (via=center); harmless if no such ways meet
+        for restr in [TurnRestrictions::default(), r] {
+            let g = grid3(restr);
+            let idx = SpatialIndex::build(&g);
+            let tch = TurnCh::build(&g, Metric::Time);
+            let mut sc = ChScratch::new(g.num_edges());
+            // Snap a grid of query points and compare to the reference search.
+            let pts = [[0.2, 0.0], [2.0, 0.3], [0.0, 1.7], [1.5, 2.0], [2.0, 2.0]];
+            for &o in &pts {
+                for &d in &pts {
+                    let (so, sd) = (idx.snap(o).unwrap(), idx.snap(d).unwrap());
+                    let reference = route_snapped(&g, &idx, &so, &sd, false, true, Metric::Time);
+                    let viach = tch.route(&g, &idx, &mut sc, &so, &sd);
+                    match (reference, viach) {
+                        (None, None) => {}
+                        (Some(a), Some(b)) => assert!(
+                            (a.time_s - b.time_s).abs() < 1e-6,
+                            "{o:?}->{d:?}: ref {} vs turn-ch {}",
+                            a.time_s,
+                            b.time_s
+                        ),
+                        (a, b) => {
+                            panic!("{o:?}->{d:?}: reachability mismatch {:?} {:?}", a.is_some(), b.is_some())
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
