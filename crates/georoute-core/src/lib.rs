@@ -25,6 +25,7 @@ pub mod geo;
 pub mod graph;
 pub mod index;
 pub mod isochrone;
+pub mod multimodal;
 pub mod osm;
 pub mod profile;
 pub mod restriction;

@@ -113,6 +113,40 @@ pub fn one_to_all(g: &Graph, src: u32, cutoff_s: Option<f64>) -> Vec<f64> {
     dist
 }
 
+/// One-to-all travel times from several sources, each with an initial offset.
+///
+/// `sources` are `(node, start_time)` pairs; entry `i` is the earliest time to
+/// reach node `i` from *any* source, or `f64::INFINITY` if beyond `cutoff_s`.
+/// This is the walk-network primitive for multimodal door-to-door isochrones:
+/// seed the origin at 0 and every alighting stop at its elapsed travel time.
+pub fn one_to_all_multi(g: &Graph, sources: &[(u32, f64)], cutoff_s: Option<f64>) -> Vec<f64> {
+    let n = g.num_nodes();
+    let mut dist = vec![f64::INFINITY; n];
+    let mut heap = BinaryHeap::new();
+    let cutoff = cutoff_s.unwrap_or(f64::INFINITY);
+
+    for &(node, t) in sources {
+        if t <= cutoff && t < dist[node as usize] {
+            dist[node as usize] = t;
+            heap.push(State { cost: t, node });
+        }
+    }
+
+    while let Some(State { cost, node }) = heap.pop() {
+        if cost > dist[node as usize] {
+            continue;
+        }
+        for e in g.neighbors(node) {
+            let next = cost + e.time_s as f64;
+            if next <= cutoff && next < dist[e.to as usize] {
+                dist[e.to as usize] = next;
+                heap.push(State { cost: next, node: e.to });
+            }
+        }
+    }
+    dist
+}
+
 /// Rebuild the path geometry and accumulate length once the target is settled.
 fn reconstruct(g: &Graph, prev: &[u32], src: u32, dst: u32, time_s: f64) -> Path {
     let mut nodes = vec![dst];

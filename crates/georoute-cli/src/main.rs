@@ -86,6 +86,34 @@ enum Command {
         #[arg(long, default_value_t = 800.0)]
         walk_radius: f64,
     },
+    /// Door-to-door multimodal reachability: walk → transit (RAPTOR) → walk.
+    /// Without --to, emits a GeoJSON isochrone polygon; with --to, the travel time.
+    Multimodal {
+        /// Foot-profile graph file from `build --profile foot`.
+        #[arg(short, long)]
+        graph: PathBuf,
+        /// GTFS directory.
+        #[arg(long)]
+        gtfs: PathBuf,
+        /// Service date YYYYMMDD.
+        #[arg(long)]
+        date: i32,
+        /// Origin "lon,lat".
+        #[arg(long)]
+        from: String,
+        /// Departure "HH:MM[:SS]".
+        #[arg(long)]
+        departure: String,
+        /// Optional destination "lon,lat" for a point-to-point time.
+        #[arg(long)]
+        to: Option<String>,
+        /// Travel-time budget in minutes.
+        #[arg(long, default_value_t = 45.0)]
+        max_minutes: f64,
+        /// Maximum number of transit legs.
+        #[arg(long, default_value_t = 4)]
+        max_transfers: usize,
+    },
     /// Preprocess a contraction hierarchy for fast routing.
     Ch {
         /// Graph file from `build`.
@@ -152,6 +180,9 @@ fn main() -> Result<()> {
         Command::Transit { gtfs, date, from, departure, max_minutes, max_transfers, walk_radius } => {
             cmd_transit(gtfs, date, &from, &departure, max_minutes, max_transfers, walk_radius)
         }
+        Command::Multimodal {
+            graph, gtfs, date, from, departure, to, max_minutes, max_transfers,
+        } => cmd_multimodal(graph, gtfs, date, &from, &departure, to, max_minutes, max_transfers),
         Command::Ch { graph, metric, turns, output } => cmd_ch(graph, &metric, turns, output),
         Command::Isochrone { graph, from, minutes } => cmd_isochrone(graph, &from, &minutes),
         Command::Matrix { graph, origins, destinations } => {
@@ -308,6 +339,55 @@ fn cmd_transit(
         r#"{{"type":"FeatureCollection","features":[{}]}}"#,
         feats.join(",")
     );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_multimodal(
+    graph: PathBuf,
+    gtfs: PathBuf,
+    date: i32,
+    from: &str,
+    departure: &str,
+    to: Option<String>,
+    max_minutes: f64,
+    max_transfers: usize,
+) -> Result<()> {
+    use georoute_core::multimodal::Multimodal;
+    use georoute_core::transit::Timetable;
+
+    let g = load_graph(&graph)?;
+    if g.profile != "foot" {
+        eprintln!("  warning: graph profile is '{}', expected 'foot' for walking legs", g.profile);
+    }
+    let idx = SpatialIndex::build(&g);
+    let origin = parse_coord(from)?;
+    let dep = parse_clock(departure)? as f64;
+    eprintln!("Loading GTFS {} for {date}...", gtfs.display());
+    let tt = Timetable::from_gtfs(&gtfs, date, 300.0).map_err(|e| anyhow!("loading GTFS: {e}"))?;
+    eprintln!("  {} stops, {} trips active", tt.num_stops(), tt.num_trips());
+    let mm = Multimodal::new(&g, &idx, &tt);
+    let max_s = max_minutes * 60.0;
+
+    if let Some(to) = to {
+        let dest = parse_coord(&to)?;
+        match mm.travel_time(origin, dest, dep, max_s, max_transfers) {
+            Some(t) => {
+                eprintln!("door-to-door: {:.1} min", t / 60.0);
+                println!("{{\"minutes\":{:.2}}}", t / 60.0);
+            }
+            None => bail!("destination not reachable within {max_minutes:.0} min"),
+        }
+    } else {
+        let ring = mm.isochrone_ring(origin, dep, max_s, max_transfers);
+        let coords: Vec<String> =
+            ring.iter().map(|p| format!("[{:.6},{:.6}]", p[0], p[1])).collect();
+        eprintln!("isochrone: {} hull vertices", ring.len());
+        println!(
+            r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{{"minutes":{max_minutes}}},"geometry":{{"type":"Polygon","coordinates":[[{}]]}}}}]}}"#,
+            coords.join(",")
+        );
+    }
     Ok(())
 }
 

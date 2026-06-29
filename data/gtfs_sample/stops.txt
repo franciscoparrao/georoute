@@ -1,4 +1,4 @@
 stop_id,stop_name,stop_lat,stop_lon
-S1,Plaza,0.0,0.0
-S2,Mercado,0.0,0.01
-S3,Hospital,0.0,0.02
+S1,Plaza,51.7652,-0.2345
+S2,Mercado,51.7660,-0.2320
+S3,Hospital,51.7665,-0.2295

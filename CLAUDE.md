@@ -42,7 +42,11 @@ salud, admisión) y equidad en Chile.
       (stops/trips/stop_times/calendar+calendar_dates), Timetable por fecha de
       servicio, RAPTOR earliest-arrival con transbordos a pie. CLI `transit`
       (isócrona de transporte público → GeoJSON). Acceso por caminata recta.
-- [ ] (v0.2) Multimodal puerta-a-puerta (access/egress por red de calles);
+- [x] (v0.2) Multimodal puerta-a-puerta (`multimodal.rs`): walk (red calles) →
+      transit (RAPTOR) → walk, como una caminata multi-fuente final sembrada en
+      el origen + cada parada alcanzada. `one_to_all_multi`, `Timetable::from_raw`.
+      CLI `multimodal` (tiempo A→B o isócrona GeoJSON). Toma el mín walk-only vs transit.
+- [ ] (v0.2) Reconstrucción de itinerario multimodal (qué bus/transbordo);
       concave-hull isócronas; E2SFCA; PyO3 + WASM. Mejorar orden contracción CH.
 
 ## Arquitectura tentativa

@@ -19,6 +19,7 @@ Smelt, Anvil, Cantus, Criterium).
 | Fastest/shortest path A→B | `route` | Dijkstra or A*, turn-aware, edge-snapped, `--metric time\|distance` |
 | Contraction Hierarchies | `ch` | preprocess for ~180× faster queries (`--turns` for turn-aware) |
 | Public transport (GTFS) | `transit` | RAPTOR earliest-arrival reachability with transfers |
+| Door-to-door multimodal | `multimodal` | walk → transit → walk, combined reachability/isochrone |
 | Isochrones | `isochrone` | reachability polygons per time cutoff |
 | Origin–destination matrix | `matrix` | parallel one-to-all (Rayon) |
 | Spatial accessibility (2SFCA) | `access` | two-step floating catchment area |
@@ -91,8 +92,27 @@ georoute transit --gtfs feed/ --date 20260629 --from -70.65,-33.44 \
     --departure 08:00 --max-minutes 45 > reachable_stops.geojson
 ```
 
-Access to stops is by straight-line walking (`--walk-radius`); wiring the street
-graph for full door-to-door legs is a follow-up.
+Access to stops is by straight-line walking (`--walk-radius`).
+
+### Door-to-door multimodal
+
+`multimodal` chains street-network walking and transit: walk to stops over the
+**foot graph**, ride (RAPTOR), then walk out — all as one combined reachability
+pass that automatically takes the best of walking the whole way or
+walk-transit-walk. Needs a `foot`-profile graph.
+
+```bash
+# Door-to-door travel time, leaving 08:00
+georoute multimodal -g foot.grt --gtfs feed/ --date 20260629 \
+    --from -70.65,-33.44 --to -70.60,-33.40 --departure 08:00
+
+# Multimodal isochrone (reachable area in ≤45 min) → GeoJSON polygon
+georoute multimodal -g foot.grt --gtfs feed/ --date 20260629 \
+    --from -70.65,-33.44 --departure 08:00 --max-minutes 45 > iso.geojson
+```
+
+Full leg-by-leg path reconstruction (which trips, where to transfer) is a
+follow-up; today it reports times and reachable areas.
 
 CSV inputs are `id,lon,lat[,value]` with an optional header; `value` is
 population for demand points and capacity for supply points.

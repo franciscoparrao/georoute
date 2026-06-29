@@ -22,6 +22,10 @@ use crate::geo::haversine;
 pub const INF: i32 = i32::MAX;
 const WALK_MPS: f64 = 5_000.0 / 3_600.0; // 5 km/h
 
+/// A route for [`Timetable::from_raw`]: `(stop_sequence, trips)` where each
+/// trip lists `(arrival, departure)` seconds per stop in the sequence.
+pub type RawRoute = (Vec<u32>, Vec<Vec<(i32, i32)>>);
+
 /// A transit stop.
 #[derive(Debug, Clone)]
 pub struct Stop {
@@ -200,6 +204,36 @@ impl Timetable {
             }
         }
         best
+    }
+
+    /// Build a timetable directly from stops and grouped routes, bypassing
+    /// GTFS. Each route is `(stop_sequence, trips)`; each trip lists `(arr, dep)`
+    /// seconds per stop in the sequence. Useful for non-GTFS sources and tests.
+    pub fn from_raw(
+        stops: Vec<Stop>,
+        routes_raw: Vec<RawRoute>,
+        transfer_radius_m: f64,
+    ) -> Timetable {
+        let mut stop_index = HashMap::new();
+        for (i, s) in stops.iter().enumerate() {
+            stop_index.insert(s.id.clone(), i as u32);
+        }
+        let mut routes = Vec::new();
+        let mut stop_routes = vec![Vec::new(); stops.len()];
+        for (seq, trips) in routes_raw {
+            let n_stops = seq.len();
+            let mut events = Vec::with_capacity(trips.len() * n_stops);
+            for t in &trips {
+                events.extend(t.iter().map(|&(arr, dep)| StopEvent { arr, dep }));
+            }
+            let r = routes.len() as u32;
+            for (pos, &s) in seq.iter().enumerate() {
+                stop_routes[s as usize].push((r, pos as u32));
+            }
+            routes.push(Route { stops: seq, n_stops, events });
+        }
+        let transfers = build_transfers(&stops, transfer_radius_m);
+        Timetable { stops, stop_index, routes, stop_routes, transfers }
     }
 
     /// Build a timetable from a GTFS directory, keeping only trips active on
