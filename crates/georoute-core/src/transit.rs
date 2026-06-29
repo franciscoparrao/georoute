@@ -1,0 +1,570 @@
+//! Public-transport routing from GTFS feeds via **RAPTOR**.
+//!
+//! RAPTOR (Round-bAsed Public Transit Optimized Router; Delling, Pajor &
+//! Werneck, 2012) computes earliest-arrival times across a transit network
+//! without building a giant time-expanded graph. It proceeds in rounds: round
+//! `k` finds the earliest arrival at every stop using at most `k` trips, by
+//! scanning the routes touched in the previous round and then relaxing foot
+//! transfers. The round number is exactly the transfer count, so it is
+//! naturally multi-criteria (arrival time vs. transfers).
+//!
+//! Scope (v0.2): a [`Timetable`] is built for one service date (active trips
+//! only). Access/egress to stops is by straight-line walking; wiring the street
+//! graph for door-to-door legs is a follow-up. Trips are assumed not to
+//! overtake within a route (the standard RAPTOR assumption).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::geo::haversine;
+
+/// Sentinel "unreachable / infinity" time in seconds.
+pub const INF: i32 = i32::MAX;
+const WALK_MPS: f64 = 5_000.0 / 3_600.0; // 5 km/h
+
+/// A transit stop.
+#[derive(Debug, Clone)]
+pub struct Stop {
+    pub id: String,
+    pub name: String,
+    pub lon: f64,
+    pub lat: f64,
+}
+
+/// One stop event on a trip: arrival and departure seconds since midnight
+/// (values may exceed 86400 for after-midnight service).
+#[derive(Debug, Clone, Copy)]
+struct StopEvent {
+    arr: i32,
+    dep: i32,
+}
+
+/// A RAPTOR route: a maximal set of trips sharing the same stop sequence,
+/// stored as a row-major `n_trips × n_stops` table sorted by departure time.
+struct Route {
+    stops: Vec<u32>,
+    n_stops: usize,
+    /// `events[trip * n_stops + pos]`.
+    events: Vec<StopEvent>,
+}
+
+impl Route {
+    fn n_trips(&self) -> usize {
+        self.events.len() / self.n_stops
+    }
+    #[inline]
+    fn ev(&self, trip: usize, pos: usize) -> StopEvent {
+        self.events[trip * self.n_stops + pos]
+    }
+    /// Earliest trip whose departure at `pos` is ≥ `time`, via binary search
+    /// (trips are sorted and non-overtaking).
+    fn earliest_trip(&self, pos: usize, time: i32) -> Option<usize> {
+        let (mut lo, mut hi) = (0usize, self.n_trips());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.ev(mid, pos).dep >= time {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        (lo < self.n_trips()).then_some(lo)
+    }
+}
+
+/// A queryable transit timetable for one service date.
+pub struct Timetable {
+    pub stops: Vec<Stop>,
+    stop_index: HashMap<String, u32>,
+    routes: Vec<Route>,
+    /// For each stop, the `(route, position)` pairs where it is served.
+    stop_routes: Vec<Vec<(u32, u32)>>,
+    /// Foot transfers per stop: `(target_stop, walk_seconds)`.
+    transfers: Vec<Vec<(u32, i32)>>,
+}
+
+impl Timetable {
+    pub fn num_stops(&self) -> usize {
+        self.stops.len()
+    }
+    pub fn num_routes(&self) -> usize {
+        self.routes.len()
+    }
+    pub fn num_trips(&self) -> usize {
+        self.routes.iter().map(|r| r.n_trips()).sum()
+    }
+    pub fn stop_id(&self, idx: u32) -> &str {
+        &self.stops[idx as usize].id
+    }
+    pub fn stop_by_id(&self, id: &str) -> Option<u32> {
+        self.stop_index.get(id).copied()
+    }
+
+    /// Nearest stops to a `[lon, lat]` point within `radius_m`, as
+    /// `(stop, walk_seconds)`. Brute force — fine for a single query.
+    pub fn stops_near(&self, point: [f64; 2], radius_m: f64) -> Vec<(u32, i32)> {
+        self.stops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let d = haversine(point, [s.lon, s.lat]);
+                (d <= radius_m).then(|| (i as u32, (d / WALK_MPS) as i32))
+            })
+            .collect()
+    }
+
+    /// Earliest-arrival RAPTOR query.
+    ///
+    /// `sources` are `(stop, time)` access points (e.g. walking arrivals at
+    /// nearby stops). Returns the earliest arrival time (seconds) at every stop
+    /// using at most `max_rounds` trips, capped at `max_arrival`. Unreachable
+    /// stops are [`INF`].
+    pub fn raptor(
+        &self,
+        sources: &[(u32, i32)],
+        max_rounds: usize,
+        max_arrival: i32,
+    ) -> Vec<i32> {
+        let n = self.stops.len();
+        let mut best = vec![INF; n]; // τ* : earliest over all rounds
+        let mut marked = vec![false; n];
+        let mut any = false;
+        for &(s, t) in sources {
+            if t < best[s as usize] {
+                best[s as usize] = t;
+                marked[s as usize] = true;
+                any = true;
+            }
+        }
+        if !any {
+            return best;
+        }
+
+        for _round in 0..max_rounds {
+            // τ_{k-1}: arrivals available for boarding this round.
+            let prev = best.clone();
+
+            // Collect routes to scan, at the earliest marked boarding position.
+            let mut queue: HashMap<u32, u32> = HashMap::new();
+            for s in 0..n as u32 {
+                if !marked[s as usize] {
+                    continue;
+                }
+                for &(r, pos) in &self.stop_routes[s as usize] {
+                    queue.entry(r).and_modify(|p| *p = (*p).min(pos)).or_insert(pos);
+                }
+                marked[s as usize] = false;
+            }
+
+            // Scan each route from its earliest boarding stop.
+            for (&r, &start) in &queue {
+                let route = &self.routes[r as usize];
+                let mut trip: Option<usize> = None;
+                for pos in start as usize..route.n_stops {
+                    let stop = route.stops[pos] as usize;
+                    if let Some(t) = trip {
+                        let arr = route.ev(t, pos).arr;
+                        if arr < best[stop].min(max_arrival) {
+                            best[stop] = arr;
+                            marked[stop] = true;
+                        }
+                    }
+                    // Can we (re)board an earlier trip here, using τ_{k-1}?
+                    let avail = prev[stop];
+                    if avail != INF {
+                        let board = trip.is_none_or(|t| avail <= route.ev(t, pos).dep);
+                        if board && let Some(et) = route.earliest_trip(pos, avail)
+                            && trip.is_none_or(|t| et < t) {
+                                trip = Some(et);
+                            }
+                    }
+                }
+            }
+
+            // Relax foot transfers from improved stops.
+            let improved: Vec<u32> =
+                (0..n as u32).filter(|&s| marked[s as usize]).collect();
+            for s in improved {
+                let base = best[s as usize];
+                for &(t, w) in &self.transfers[s as usize] {
+                    let arr = base.saturating_add(w);
+                    if arr < best[t as usize].min(max_arrival) {
+                        best[t as usize] = arr;
+                        marked[t as usize] = true;
+                    }
+                }
+            }
+
+            if !marked.iter().any(|&m| m) {
+                break; // converged
+            }
+        }
+        best
+    }
+
+    /// Build a timetable from a GTFS directory, keeping only trips active on
+    /// `date` (a `YYYYMMDD` integer). `transfer_radius_m` controls foot
+    /// transfers generated between nearby stops.
+    pub fn from_gtfs<P: AsRef<Path>>(
+        dir: P,
+        date: i32,
+        transfer_radius_m: f64,
+    ) -> Result<Timetable, GtfsError> {
+        let dir = dir.as_ref();
+        let stops = read_stops(dir)?;
+        let mut stop_index = HashMap::new();
+        for (i, s) in stops.iter().enumerate() {
+            stop_index.insert(s.id.clone(), i as u32);
+        }
+
+        let active = active_services(dir, date)?;
+        let trip_service = read_trip_services(dir)?; // trip_id -> service_id
+        // Gather active trips' stop sequences.
+        let trips = read_stop_times(dir, &stop_index, &trip_service, &active)?;
+
+        // Group trips with identical stop sequence into RAPTOR routes.
+        let mut groups: HashMap<Vec<u32>, Vec<Vec<StopEvent>>> = HashMap::new();
+        for (seq, events) in trips {
+            groups.entry(seq).or_default().push(events);
+        }
+        let mut routes = Vec::new();
+        let mut stop_routes = vec![Vec::new(); stops.len()];
+        for (seq, mut trip_list) in groups {
+            // Sort trips by departure at the first stop (non-overtaking assumed).
+            trip_list.sort_by_key(|t| t[0].dep);
+            let n_stops = seq.len();
+            let mut events = Vec::with_capacity(trip_list.len() * n_stops);
+            for t in &trip_list {
+                events.extend_from_slice(t);
+            }
+            let r = routes.len() as u32;
+            for (pos, &s) in seq.iter().enumerate() {
+                stop_routes[s as usize].push((r, pos as u32));
+            }
+            routes.push(Route { stops: seq, n_stops, events });
+        }
+
+        let transfers = build_transfers(&stops, transfer_radius_m);
+
+        Ok(Timetable { stops, stop_index, routes, stop_routes, transfers })
+    }
+}
+
+/// Foot transfers between stops within `radius_m`, via a uniform grid.
+fn build_transfers(stops: &[Stop], radius_m: f64) -> Vec<Vec<(u32, i32)>> {
+    let mut transfers = vec![Vec::new(); stops.len()];
+    if stops.is_empty() {
+        return transfers;
+    }
+    // ~radius cell in degrees (latitude-based; good enough at city scale).
+    let cell = (radius_m / 111_320.0).max(1e-5);
+    let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+    let key = |lon: f64, lat: f64| ((lon / cell) as i32, (lat / cell) as i32);
+    for (i, s) in stops.iter().enumerate() {
+        grid.entry(key(s.lon, s.lat)).or_default().push(i as u32);
+    }
+    for (i, s) in stops.iter().enumerate() {
+        let (gx, gy) = key(s.lon, s.lat);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(cands) = grid.get(&(gx + dx, gy + dy)) {
+                    for &j in cands {
+                        if j as usize == i {
+                            continue;
+                        }
+                        let o = &stops[j as usize];
+                        let d = haversine([s.lon, s.lat], [o.lon, o.lat]);
+                        if d <= radius_m {
+                            transfers[i].push((j, (d / WALK_MPS) as i32));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    transfers
+}
+
+// --- GTFS parsing ----------------------------------------------------------
+
+/// Errors building a [`Timetable`] from GTFS.
+#[derive(Debug, thiserror::Error)]
+pub enum GtfsError {
+    #[error("GTFS CSV error in {0}: {1}")]
+    Csv(String, csv::Error),
+    #[error("missing required file {0}")]
+    Missing(String),
+    #[error("{0} missing required column '{1}'")]
+    Column(String, String),
+}
+
+/// Open a GTFS file and resolve the indices of required columns.
+fn open(
+    dir: &Path,
+    file: &str,
+    cols: &[&str],
+) -> Result<(csv::Reader<std::fs::File>, Vec<usize>), GtfsError> {
+    let path = dir.join(file);
+    let mut rdr = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .flexible(true)
+        .from_path(&path)
+        .map_err(|_| GtfsError::Missing(file.into()))?;
+    let headers = rdr.headers().map_err(|e| GtfsError::Csv(file.into(), e))?;
+    // GTFS files sometimes carry a UTF-8 BOM on the first header.
+    let idx = cols
+        .iter()
+        .map(|c| {
+            headers
+                .iter()
+                .position(|h| h.trim_start_matches('\u{feff}').trim() == *c)
+                .ok_or_else(|| GtfsError::Column(file.into(), (*c).into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((rdr, idx))
+}
+
+fn read_stops(dir: &Path) -> Result<Vec<Stop>, GtfsError> {
+    let (mut rdr, ix) = open(dir, "stops.txt", &["stop_id", "stop_name", "stop_lat", "stop_lon"])?;
+    let mut stops = Vec::new();
+    for rec in rdr.records() {
+        let rec = rec.map_err(|e| GtfsError::Csv("stops.txt".into(), e))?;
+        let (Some(lat), Some(lon)) = (
+            rec.get(ix[2]).and_then(|v| v.trim().parse::<f64>().ok()),
+            rec.get(ix[3]).and_then(|v| v.trim().parse::<f64>().ok()),
+        ) else {
+            continue;
+        };
+        stops.push(Stop {
+            id: rec.get(ix[0]).unwrap_or("").to_string(),
+            name: rec.get(ix[1]).unwrap_or("").to_string(),
+            lon,
+            lat,
+        });
+    }
+    Ok(stops)
+}
+
+fn read_trip_services(dir: &Path) -> Result<HashMap<String, String>, GtfsError> {
+    let (mut rdr, ix) = open(dir, "trips.txt", &["trip_id", "service_id"])?;
+    let mut map = HashMap::new();
+    for rec in rdr.records() {
+        let rec = rec.map_err(|e| GtfsError::Csv("trips.txt".into(), e))?;
+        if let (Some(t), Some(s)) = (rec.get(ix[0]), rec.get(ix[1])) {
+            map.insert(t.to_string(), s.to_string());
+        }
+    }
+    Ok(map)
+}
+
+/// Trips active on `date`, as `(stop_sequence, events)` pairs.
+type ActiveTrip = (Vec<u32>, Vec<StopEvent>);
+
+fn read_stop_times(
+    dir: &Path,
+    stop_index: &HashMap<String, u32>,
+    trip_service: &HashMap<String, String>,
+    active: &std::collections::HashSet<String>,
+) -> Result<Vec<ActiveTrip>, GtfsError> {
+    let (mut rdr, ix) = open(
+        dir,
+        "stop_times.txt",
+        &["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"],
+    )?;
+    // Accumulate per-trip rows; only keep trips whose service is active.
+    let mut by_trip: HashMap<String, Vec<(i32, u32, StopEvent)>> = HashMap::new();
+    for rec in rdr.records() {
+        let rec = rec.map_err(|e| GtfsError::Csv("stop_times.txt".into(), e))?;
+        let trip = rec.get(ix[0]).unwrap_or("");
+        let active_here = trip_service.get(trip).map(|s| active.contains(s)).unwrap_or(false);
+        if !active_here {
+            continue;
+        }
+        let (Some(arr), Some(dep)) = (
+            rec.get(ix[1]).and_then(parse_gtfs_time),
+            rec.get(ix[2]).and_then(parse_gtfs_time),
+        ) else {
+            continue;
+        };
+        let Some(&stop) = rec.get(ix[3]).and_then(|s| stop_index.get(s)) else {
+            continue;
+        };
+        let seq: i32 = rec.get(ix[4]).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        by_trip.entry(trip.to_string()).or_default().push((seq, stop, StopEvent { arr, dep }));
+    }
+
+    let mut out = Vec::new();
+    for (_trip, mut rows) in by_trip {
+        rows.sort_by_key(|r| r.0); // by stop_sequence
+        if rows.len() < 2 {
+            continue;
+        }
+        let stops = rows.iter().map(|r| r.1).collect();
+        let events = rows.iter().map(|r| r.2).collect();
+        out.push((stops, events));
+    }
+    Ok(out)
+}
+
+/// Parse `"HH:MM:SS"` (hours may exceed 24) into seconds since midnight.
+fn parse_gtfs_time(s: &str) -> Option<i32> {
+    let mut it = s.trim().split(':');
+    let h: i32 = it.next()?.parse().ok()?;
+    let m: i32 = it.next()?.parse().ok()?;
+    let sec: i32 = it.next()?.parse().ok()?;
+    Some(h * 3600 + m * 60 + sec)
+}
+
+/// Service ids active on `date` (`YYYYMMDD`), from calendar + calendar_dates.
+fn active_services(dir: &Path, date: i32) -> Result<std::collections::HashSet<String>, GtfsError> {
+    use std::collections::HashSet;
+    let mut active: HashSet<String> = HashSet::new();
+    let weekday = weekday_mon0(date); // 0 = Monday … 6 = Sunday
+
+    // calendar.txt (optional if calendar_dates carries everything).
+    if let Ok((mut rdr, ix)) = open(
+        dir,
+        "calendar.txt",
+        &["service_id", "monday", "tuesday", "wednesday", "thursday", "friday",
+          "saturday", "sunday", "start_date", "end_date"],
+    ) {
+        for rec in rdr.records() {
+            let rec = rec.map_err(|e| GtfsError::Csv("calendar.txt".into(), e))?;
+            let start: i32 = rec.get(ix[8]).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            let end: i32 = rec.get(ix[9]).and_then(|v| v.trim().parse().ok()).unwrap_or(99999999);
+            if date < start || date > end {
+                continue;
+            }
+            let runs = rec.get(ix[1 + weekday]).map(|v| v.trim() == "1").unwrap_or(false);
+            if runs
+                && let Some(s) = rec.get(ix[0]) {
+                    active.insert(s.to_string());
+                }
+        }
+    }
+
+    // calendar_dates.txt exceptions (1 = added, 2 = removed).
+    if let Ok((mut rdr, ix)) =
+        open(dir, "calendar_dates.txt", &["service_id", "date", "exception_type"])
+    {
+        for rec in rdr.records() {
+            let rec = rec.map_err(|e| GtfsError::Csv("calendar_dates.txt".into(), e))?;
+            let d: i32 = rec.get(ix[1]).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if d != date {
+                continue;
+            }
+            let Some(sid) = rec.get(ix[0]) else { continue };
+            match rec.get(ix[2]).map(|v| v.trim()) {
+                Some("1") => {
+                    active.insert(sid.to_string());
+                }
+                Some("2") => {
+                    active.remove(sid);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(active)
+}
+
+/// Day of week for a `YYYYMMDD` date, 0 = Monday … 6 = Sunday (Sakamoto).
+fn weekday_mon0(date: i32) -> usize {
+    let y = date / 10000;
+    let m = (date / 100) % 100;
+    let d = date % 100;
+    let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if m < 3 { y - 1 } else { y };
+    // Sakamoto: 0 = Sunday … 6 = Saturday.
+    let w = (y + y / 4 - y / 100 + y / 400 + t[(m - 1) as usize] + d) % 7;
+    ((w + 6) % 7) as usize // shift so Monday = 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(arr: i32, dep: i32) -> StopEvent {
+        StopEvent { arr, dep }
+    }
+    fn stop(id: &str, lon: f64, lat: f64) -> Stop {
+        Stop { id: id.into(), name: id.into(), lon, lat }
+    }
+
+    /// Hand-built timetable, bypassing CSV parsing.
+    fn make(routes_raw: Vec<(Vec<u32>, Vec<Vec<StopEvent>>)>, stops: Vec<Stop>) -> Timetable {
+        let mut stop_index = HashMap::new();
+        for (i, s) in stops.iter().enumerate() {
+            stop_index.insert(s.id.clone(), i as u32);
+        }
+        let mut routes = Vec::new();
+        let mut stop_routes = vec![Vec::new(); stops.len()];
+        for (seq, trips) in routes_raw {
+            let n_stops = seq.len();
+            let mut events = Vec::new();
+            for t in &trips {
+                events.extend_from_slice(t);
+            }
+            let r = routes.len() as u32;
+            for (pos, &s) in seq.iter().enumerate() {
+                stop_routes[s as usize].push((r, pos as u32));
+            }
+            routes.push(Route { stops: seq, n_stops, events });
+        }
+        let transfers = build_transfers(&stops, 300.0);
+        Timetable { stops, stop_index, routes, stop_routes, transfers }
+    }
+
+    #[test]
+    fn direct_trip_earliest_arrival() {
+        // A→B→C, one trip dep A 08:00, B 08:10, C 08:20.
+        let stops = vec![stop("A", 0.0, 0.0), stop("B", 1.0, 0.0), stop("C", 2.0, 0.0)];
+        let tt = make(
+            vec![(vec![0, 1, 2], vec![vec![ev(28800, 28800), ev(29400, 29400), ev(30000, 30000)]])],
+            stops,
+        );
+        let arr = tt.raptor(&[(0, 28800)], 4, INF);
+        assert_eq!(arr[1], 29400); // B at 08:10
+        assert_eq!(arr[2], 30000); // C at 08:20
+    }
+
+    #[test]
+    fn missing_an_earlier_trip_takes_the_next() {
+        // Two trips on A→B: 08:00→08:10 and 08:30→08:40. Departing 08:05 misses
+        // the first, catches the second.
+        let stops = vec![stop("A", 0.0, 0.0), stop("B", 1.0, 0.0)];
+        let tt = make(
+            vec![(
+                vec![0, 1],
+                vec![vec![ev(28800, 28800), ev(29400, 29400)], vec![ev(30600, 30600), ev(31200, 31200)]],
+            )],
+            stops,
+        );
+        assert_eq!(tt.raptor(&[(0, 28800)], 2, INF)[1], 29400);
+        assert_eq!(tt.raptor(&[(0, 29100)], 2, INF)[1], 31200);
+    }
+
+    #[test]
+    fn transfer_needs_a_second_round() {
+        // Route1 A→B arr 08:10; Route2 B→C dep 08:15 arr 08:25. C needs 2 trips.
+        let stops = vec![stop("A", 0.0, 0.0), stop("B", 1.0, 0.0), stop("C", 2.0, 0.0)];
+        let tt = make(
+            vec![
+                (vec![0, 1], vec![vec![ev(28800, 28800), ev(29400, 29400)]]),
+                (vec![1, 2], vec![vec![ev(29700, 29700), ev(30300, 30300)]]),
+            ],
+            stops,
+        );
+        // One trip only: C unreachable.
+        assert_eq!(tt.raptor(&[(0, 28800)], 1, INF)[2], INF);
+        // Two trips: C at 08:25.
+        assert_eq!(tt.raptor(&[(0, 28800)], 2, INF)[2], 30300);
+    }
+
+    #[test]
+    fn weekday_sakamoto() {
+        assert_eq!(weekday_mon0(20260629), 0); // 2026-06-29 is a Monday
+        assert_eq!(weekday_mon0(20260628), 6); // Sunday
+    }
+}

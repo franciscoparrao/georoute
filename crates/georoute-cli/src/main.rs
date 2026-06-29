@@ -61,6 +61,31 @@ enum Command {
         #[arg(long)]
         ch: Option<PathBuf>,
     },
+    /// Public-transport reachability from a point at a departure time (RAPTOR
+    /// over a GTFS feed). Outputs reached stops as GeoJSON points.
+    Transit {
+        /// GTFS directory (unzipped: stops.txt, trips.txt, stop_times.txt, ...).
+        #[arg(long)]
+        gtfs: PathBuf,
+        /// Service date as YYYYMMDD.
+        #[arg(long)]
+        date: i32,
+        /// Origin as "lon,lat".
+        #[arg(long)]
+        from: String,
+        /// Departure time "HH:MM" or "HH:MM:SS".
+        #[arg(long)]
+        departure: String,
+        /// Travel-time budget in minutes.
+        #[arg(long, default_value_t = 60.0)]
+        max_minutes: f64,
+        /// Maximum number of transit legs (rounds).
+        #[arg(long, default_value_t = 4)]
+        max_transfers: usize,
+        /// Walking radius (m) to access stops from the origin.
+        #[arg(long, default_value_t = 800.0)]
+        walk_radius: f64,
+    },
     /// Preprocess a contraction hierarchy for fast routing.
     Ch {
         /// Graph file from `build`.
@@ -123,6 +148,9 @@ fn main() -> Result<()> {
         Command::Build { input, profile, output } => cmd_build(input, &profile, output),
         Command::Route { graph, from, to, algo, ignore_turns, metric, ch } => {
             cmd_route(graph, &from, &to, &algo, ignore_turns, &metric, ch)
+        }
+        Command::Transit { gtfs, date, from, departure, max_minutes, max_transfers, walk_radius } => {
+            cmd_transit(gtfs, date, &from, &departure, max_minutes, max_transfers, walk_radius)
         }
         Command::Ch { graph, metric, turns, output } => cmd_ch(graph, &metric, turns, output),
         Command::Isochrone { graph, from, minutes } => cmd_isochrone(graph, &from, &minutes),
@@ -222,6 +250,76 @@ fn cmd_route(
     );
     println!("{}", path_to_geojson(&g, &path));
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_transit(
+    gtfs: PathBuf,
+    date: i32,
+    from: &str,
+    departure: &str,
+    max_minutes: f64,
+    max_transfers: usize,
+    walk_radius: f64,
+) -> Result<()> {
+    use georoute_core::transit::{INF, Timetable};
+
+    let origin = parse_coord(from)?;
+    let dep_s = parse_clock(departure)?;
+    eprintln!("Loading GTFS {} for {date}...", gtfs.display());
+    let tt = Timetable::from_gtfs(&gtfs, date, 300.0)
+        .map_err(|e| anyhow!("loading GTFS: {e}"))?;
+    eprintln!(
+        "  {} stops, {} routes, {} trips active",
+        tt.num_stops(),
+        tt.num_routes(),
+        tt.num_trips()
+    );
+
+    // Access: walk from the origin to nearby stops.
+    let access = tt.stops_near(origin, walk_radius);
+    if access.is_empty() {
+        bail!("no transit stops within {walk_radius:.0} m of the origin");
+    }
+    let sources: Vec<(u32, i32)> = access.iter().map(|&(s, w)| (s, dep_s + w)).collect();
+    let budget = dep_s + (max_minutes * 60.0) as i32;
+    let arr = tt.raptor(&sources, max_transfers, budget);
+
+    // Emit reached stops as GeoJSON points with travel minutes from departure.
+    let mut feats = Vec::new();
+    let mut reached = 0;
+    for (i, a) in arr.iter().enumerate() {
+        if *a == INF || *a > budget {
+            continue;
+        }
+        reached += 1;
+        let s = &tt.stops[i];
+        feats.push(format!(
+            r#"{{"type":"Feature","properties":{{"stop":"{}","name":"{}","minutes":{:.1}}},"geometry":{{"type":"Point","coordinates":[{:.6},{:.6}]}}}}"#,
+            s.id.replace('"', "'"),
+            s.name.replace('"', "'"),
+            (*a - dep_s) as f64 / 60.0,
+            s.lon,
+            s.lat
+        ));
+    }
+    eprintln!("  {reached} stops reachable within {max_minutes:.0} min");
+    println!(
+        r#"{{"type":"FeatureCollection","features":[{}]}}"#,
+        feats.join(",")
+    );
+    Ok(())
+}
+
+fn parse_clock(s: &str) -> Result<i32> {
+    let p: Vec<&str> = s.split(':').collect();
+    if p.len() < 2 {
+        bail!("time must be HH:MM[:SS], got '{s}'");
+    }
+    let h: i32 = p[0].trim().parse().context("parsing hour")?;
+    let m: i32 = p[1].trim().parse().context("parsing minute")?;
+    let sec: i32 = p.get(2).map(|v| v.trim().parse().unwrap_or(0)).unwrap_or(0);
+    Ok(h * 3600 + m * 60 + sec)
 }
 
 fn cmd_ch(graph: PathBuf, metric: &str, turns: bool, output: PathBuf) -> Result<()> {

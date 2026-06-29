@@ -38,8 +38,12 @@ salud, admisión) y equidad en Chile.
       Validado vs route_snapped turn-aware (test diferencial con restricción).
       CLI `ch --turns` y `route --ch` auto-detecta (StoredCh enum). Bug encontrado
       y corregido en turn_search: no chequeaba nodo-semilla como destino.
-- [ ] (v0.2) Transporte público (GTFS); concave-hull isócronas; E2SFCA;
-      PyO3 + WASM. Mejorar orden de contracción (+98% edges); via-way restrictions.
+- [x] (v0.2) Transporte público GTFS + RAPTOR (`transit.rs`): parser GTFS
+      (stops/trips/stop_times/calendar+calendar_dates), Timetable por fecha de
+      servicio, RAPTOR earliest-arrival con transbordos a pie. CLI `transit`
+      (isócrona de transporte público → GeoJSON). Acceso por caminata recta.
+- [ ] (v0.2) Multimodal puerta-a-puerta (access/egress por red de calles);
+      concave-hull isócronas; E2SFCA; PyO3 + WASM. Mejorar orden contracción CH.
 
 ## Arquitectura tentativa
 - `georoute-core`: grafo, algoritmos de caminos, isócronas.

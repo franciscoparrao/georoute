@@ -28,6 +28,7 @@ pub mod isochrone;
 pub mod osm;
 pub mod profile;
 pub mod restriction;
+pub mod transit;
 
 pub use graph::Graph;
 pub use profile::Profile;

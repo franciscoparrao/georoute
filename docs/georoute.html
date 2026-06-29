@@ -327,6 +327,7 @@ curl <span class="g">"localhost:8080/isochrone?from=-70.65,-33.44&amp;minutes=10
       <span class="pill ok">✓ Contraction Hierarchies</span>
       <span class="pill ok">✓ CH turn-aware</span>
       <span class="pill ok">✓ Servidor HTTP (JSON)</span>
+      <span class="pill ok">✓ Transporte público (GTFS/RAPTOR)</span>
       <span class="pill ok">✓ Paridad OSRM validada</span>
     </p>
   </div>
@@ -340,9 +341,10 @@ curl <span class="g">"localhost:8080/isochrone?from=-70.65,-33.44&amp;minutes=10
 
     <div class="future">
       <div class="fcard"><div class="tag">Modelo</div>
-        <h4>Transporte público (GTFS)</h4>
-        <p>Ruteo multimodal con horarios reales: combinar caminata con buses y
-        Metro para accesibilidad realista en hora punta.</p></div>
+        <h4>Multimodal puerta a puerta</h4>
+        <p>El motor RAPTOR sobre GTFS ya resuelve alcanzabilidad en transporte
+        público; falta enlazar el acceso/egreso por la red de calles para
+        viajes completos casa→destino combinando caminata, bus y Metro.</p></div>
       <div class="fcard"><div class="tag">Modelo</div>
         <h4>Isócronas de borde cóncavo</h4>
         <p>Reemplazar el convex hull por alpha-shapes para polígonos ajustados a

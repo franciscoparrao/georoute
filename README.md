@@ -18,6 +18,7 @@ Smelt, Anvil, Cantus, Criterium).
 | OSM PBF → routable graph | `build` | CSR graph, car/foot profiles, turn restrictions |
 | Fastest/shortest path A→B | `route` | Dijkstra or A*, turn-aware, edge-snapped, `--metric time\|distance` |
 | Contraction Hierarchies | `ch` | preprocess for ~180× faster queries (`--turns` for turn-aware) |
+| Public transport (GTFS) | `transit` | RAPTOR earliest-arrival reachability with transfers |
 | Isochrones | `isochrone` | reachability polygons per time cutoff |
 | Origin–destination matrix | `matrix` | parallel one-to-all (Rayon) |
 | Spatial accessibility (2SFCA) | `access` | two-step floating catchment area |
@@ -77,6 +78,21 @@ curl -X POST localhost:8080/access -d '{"demand":[[-70.65,-33.44,400000]],"suppl
 Routing scratch buffers are pooled, so concurrent requests don't reallocate the
 O(n) search arrays. The server is offline and self-contained — no external
 routing API is contacted.
+
+## Public transport (GTFS)
+
+Transit reachability uses **RAPTOR** over a GTFS feed (unzipped directory). It
+computes earliest-arrival times for a departure time and service date, with foot
+transfers between nearby stops; the round number is the transfer count.
+
+```bash
+# Stops reachable from a point in ≤45 min by transit, leaving 08:00 on 2026-06-29
+georoute transit --gtfs feed/ --date 20260629 --from -70.65,-33.44 \
+    --departure 08:00 --max-minutes 45 > reachable_stops.geojson
+```
+
+Access to stops is by straight-line walking (`--walk-radius`); wiring the street
+graph for full door-to-door legs is a follow-up.
 
 CSV inputs are `id,lon,lat[,value]` with an optional header; `value` is
 population for demand points and capacity for supply points.

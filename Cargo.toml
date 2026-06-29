@@ -34,6 +34,9 @@ bincode = { version = "1.3" }
 # OSM PBF reading
 osmpbf = "0.3"
 
+# GTFS (CSV) reading
+csv = "1.3"
+
 # CLI
 clap = { version = "4", features = ["derive"] }
 
