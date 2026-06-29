@@ -52,8 +52,11 @@ georoute ch -g area-car.grt --metric time -o area-car.chg
 georoute route -g area-car.grt --ch area-car.chg --from " -70.65,-33.44" --to " -70.60,-33.40"
 ```
 
-CH queries are turn-agnostic (they use the metric the hierarchy was built with);
-omit `--ch` for turn-aware routing.
+The node-based CH is turn-agnostic; `--turns` builds a turn-aware (edge-based)
+hierarchy that honors restrictions. The turn-aware CH is exact but heavy
+(Santiago: ~95 min build, 247 MB, 3.8 M shortcuts) — its payoff is in
+server/batch use where the load amortizes over many queries, not one-shot CLI
+calls. Omit `--ch` for an always-correct turn-aware search without preprocessing.
 
 CSV inputs are `id,lon,lat[,value]` with an optional header; `value` is
 population for demand points and capacity for supply points.
