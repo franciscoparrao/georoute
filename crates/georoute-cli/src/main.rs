@@ -85,6 +85,9 @@ enum Command {
         /// Walking radius (m) to access stops from the origin.
         #[arg(long, default_value_t = 800.0)]
         walk_radius: f64,
+        /// GTFS-Realtime feed file (.pb) to apply (needs --features gtfs-rt).
+        #[arg(long)]
+        rt: Option<PathBuf>,
     },
     /// Door-to-door multimodal reachability: walk → transit (RAPTOR) → walk.
     /// Without --to, emits a GeoJSON isochrone polygon; with --to, the travel time.
@@ -113,6 +116,9 @@ enum Command {
         /// Maximum number of transit legs.
         #[arg(long, default_value_t = 4)]
         max_transfers: usize,
+        /// GTFS-Realtime feed file (.pb) to apply (needs --features gtfs-rt).
+        #[arg(long)]
+        rt: Option<PathBuf>,
     },
     /// Preprocess a contraction hierarchy for fast routing.
     Ch {
@@ -186,12 +192,16 @@ fn main() -> Result<()> {
         Command::Route { graph, from, to, algo, ignore_turns, metric, ch } => {
             cmd_route(graph, &from, &to, &algo, ignore_turns, &metric, ch)
         }
-        Command::Transit { gtfs, date, from, departure, max_minutes, max_transfers, walk_radius } => {
-            cmd_transit(gtfs, date, &from, &departure, max_minutes, max_transfers, walk_radius)
-        }
+        Command::Transit {
+            gtfs, date, from, departure, max_minutes, max_transfers, walk_radius, rt,
+        } => cmd_transit(
+            gtfs, date, &from, &departure, max_minutes, max_transfers, walk_radius, rt,
+        ),
         Command::Multimodal {
-            graph, gtfs, date, from, departure, to, max_minutes, max_transfers,
-        } => cmd_multimodal(graph, gtfs, date, &from, &departure, to, max_minutes, max_transfers),
+            graph, gtfs, date, from, departure, to, max_minutes, max_transfers, rt,
+        } => cmd_multimodal(
+            graph, gtfs, date, &from, &departure, to, max_minutes, max_transfers, rt,
+        ),
         Command::Ch { graph, metric, turns, output } => cmd_ch(graph, &metric, turns, output),
         Command::Isochrone { graph, from, minutes } => cmd_isochrone(graph, &from, &minutes),
         Command::Matrix { graph, origins, destinations } => {
@@ -301,14 +311,16 @@ fn cmd_transit(
     max_minutes: f64,
     max_transfers: usize,
     walk_radius: f64,
+    rt: Option<PathBuf>,
 ) -> Result<()> {
     use georoute_core::transit::{INF, Timetable};
 
     let origin = parse_coord(from)?;
     let dep_s = parse_clock(departure)?;
     eprintln!("Loading GTFS {} for {date}...", gtfs.display());
-    let tt = Timetable::from_gtfs(&gtfs, date, 300.0)
+    let mut tt = Timetable::from_gtfs(&gtfs, date, 300.0)
         .map_err(|e| anyhow!("loading GTFS: {e}"))?;
+    apply_rt(&mut tt, rt)?;
     eprintln!(
         "  {} stops, {} routes, {} trips active",
         tt.num_stops(),
@@ -361,6 +373,7 @@ fn cmd_multimodal(
     to: Option<String>,
     max_minutes: f64,
     max_transfers: usize,
+    rt: Option<PathBuf>,
 ) -> Result<()> {
     use georoute_core::multimodal::Multimodal;
     use georoute_core::transit::Timetable;
@@ -373,7 +386,8 @@ fn cmd_multimodal(
     let origin = parse_coord(from)?;
     let dep = parse_clock(departure)? as f64;
     eprintln!("Loading GTFS {} for {date}...", gtfs.display());
-    let tt = Timetable::from_gtfs(&gtfs, date, 300.0).map_err(|e| anyhow!("loading GTFS: {e}"))?;
+    let mut tt = Timetable::from_gtfs(&gtfs, date, 300.0).map_err(|e| anyhow!("loading GTFS: {e}"))?;
+    apply_rt(&mut tt, rt)?;
     eprintln!("  {} stops, {} trips active", tt.num_stops(), tt.num_trips());
     let mm = Multimodal::new(&g, &idx, &tt);
     let max_s = max_minutes * 60.0;
@@ -433,6 +447,24 @@ fn cmd_multimodal(
         );
     }
     Ok(())
+}
+
+/// Apply an optional GTFS-Realtime feed to a timetable. Compiled in only with
+/// the `gtfs-rt` feature; otherwise `--rt` is rejected with a clear message.
+fn apply_rt(tt: &mut georoute_core::transit::Timetable, rt: Option<PathBuf>) -> Result<()> {
+    let Some(path) = rt else { return Ok(()) };
+    #[cfg(feature = "gtfs-rt")]
+    {
+        let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let n = tt.apply_realtime(&bytes);
+        eprintln!("  applied {n} real-time trip updates from {}", path.display());
+        Ok(())
+    }
+    #[cfg(not(feature = "gtfs-rt"))]
+    {
+        let _ = (tt, &path);
+        bail!("--rt requires building with `--features gtfs-rt`");
+    }
 }
 
 fn parse_clock(s: &str) -> Result<i32> {

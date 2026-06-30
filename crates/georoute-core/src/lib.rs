@@ -29,6 +29,8 @@ pub mod multimodal;
 pub mod osm;
 pub mod profile;
 pub mod restriction;
+#[cfg(feature = "gtfs-rt")]
+pub mod rt;
 pub mod transit;
 
 pub use graph::Graph;

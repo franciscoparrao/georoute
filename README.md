@@ -94,6 +94,22 @@ georoute transit --gtfs feed/ --date 20260629 --from -70.65,-33.44 \
 
 Access to stops is by straight-line walking (`--walk-radius`).
 
+#### Real-time (optional)
+
+Build with `--features gtfs-rt` to apply a **GTFS-Realtime** feed (delays,
+cancellations) on top of the schedule, turning isochrones from "by timetable"
+into "by the bus that's actually coming":
+
+```bash
+cargo build --release --features gtfs-rt
+georoute transit --gtfs feed/ --date 20260629 --from -70.65,-33.44 \
+    --departure 08:00 --rt realtime.pb
+```
+
+The feed is a local `.pb` file you supply — georoute decodes it with a
+hand-rolled protobuf reader (no `prost`/`protoc`, no extra dependencies) and
+never fetches it over the network, keeping the engine offline by default.
+
 ### Door-to-door multimodal
 
 `multimodal` chains street-network walking and transit: walk to stops over the

@@ -53,6 +53,11 @@ salud, admisión) y equidad en Chile.
 - [x] (v0.2) 2SFCA multimodal (`Multimodal::two_sfca`): catchments por tiempo
       door-to-door en transporte público (reusa reachability por oferta, paralelo
       con Rayon). CLI `access --gtfs --date --departure`. Búsqueda desde la oferta.
+- [x] (v0.2) GTFS-Realtime OPCIONAL tras feature `gtfs-rt` (`rt.rs`): decoder
+      protobuf hecho a mano (sin prost/protoc/red, 0 deps extra). Timetable::
+      apply_realtime aplica TripUpdates (atrasos propagados, cancelaciones).
+      CLI `transit/multimodal --rt feed.pb`. Offline by default: el usuario
+      provee el .pb. Validado: bus atrasado → RAPTOR rerutea a pie.
 - [ ] (v0.2) rRAPTOR (dirección demanda→oferta); concave-hull isócronas; E2SFCA
       (decaimiento gaussiano); PyO3 + WASM. Mejorar orden contracción CH.
 

@@ -11,6 +11,10 @@ description = "Command-line interface for georoute: build graphs, route, isochro
 name = "georoute"
 path = "src/main.rs"
 
+[features]
+# Forward optional GTFS-Realtime support to the core engine.
+gtfs-rt = ["georoute-core/gtfs-rt"]
+
 [dependencies]
 georoute-core.workspace = true
 clap.workspace = true

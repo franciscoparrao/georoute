@@ -16,3 +16,4 @@ Cargo.lock.bak
 /data/santiago.osrm*
 /data/santiago_dist*
 /data/car_distance.lua
+/data/*.pb

@@ -110,6 +110,10 @@ struct Route {
     n_stops: usize,
     /// `events[trip * n_stops + pos]`.
     events: Vec<StopEvent>,
+    /// GTFS trip id per trip (parallel to the rows); empty for non-GTFS sources.
+    /// Used by real-time updates to target a specific trip.
+    #[cfg_attr(not(feature = "gtfs-rt"), allow(dead_code))]
+    trip_ids: Vec<String>,
 }
 
 impl Route {
@@ -119,6 +123,28 @@ impl Route {
     #[inline]
     fn ev(&self, trip: usize, pos: usize) -> StopEvent {
         self.events[trip * self.n_stops + pos]
+    }
+    #[cfg(feature = "gtfs-rt")]
+    #[inline]
+    fn ev_mut(&mut self, trip: usize, pos: usize) -> &mut StopEvent {
+        &mut self.events[trip * self.n_stops + pos]
+    }
+    /// Re-sort trips by departure at the first stop (restores the boarding
+    /// order after real-time edits). Reorders `events` rows and `trip_ids`.
+    #[cfg(feature = "gtfs-rt")]
+    fn resort(&mut self) {
+        let nt = self.n_trips();
+        let ns = self.n_stops;
+        let mut order: Vec<usize> = (0..nt).collect();
+        order.sort_by_key(|&t| self.events[t * ns].dep);
+        let mut ev = Vec::with_capacity(self.events.len());
+        let mut ids = Vec::with_capacity(nt);
+        for &t in &order {
+            ev.extend_from_slice(&self.events[t * ns..t * ns + ns]);
+            ids.push(std::mem::take(&mut self.trip_ids[t]));
+        }
+        self.events = ev;
+        self.trip_ids = ids;
     }
     /// Earliest trip whose departure at `pos` is ≥ `time`, via binary search
     /// (trips are sorted and non-overtaking).
@@ -299,7 +325,8 @@ impl Timetable {
             for (pos, &s) in seq.iter().enumerate() {
                 stop_routes[s as usize].push((r, pos as u32));
             }
-            routes.push(Route { stops: seq, n_stops, events });
+            let trip_ids = vec![String::new(); trips.len()];
+            routes.push(Route { stops: seq, n_stops, events, trip_ids });
         }
         let transfers = build_transfers(&stops, transfer_radius_m);
         Timetable { stops, stop_index, routes, stop_routes, transfers }
@@ -326,30 +353,110 @@ impl Timetable {
         let trips = read_stop_times(dir, &stop_index, &trip_service, &active)?;
 
         // Group trips with identical stop sequence into RAPTOR routes.
-        let mut groups: HashMap<Vec<u32>, Vec<Vec<StopEvent>>> = HashMap::new();
-        for (seq, events) in trips {
-            groups.entry(seq).or_default().push(events);
+        let mut groups: HashMap<Vec<u32>, Vec<(String, Vec<StopEvent>)>> = HashMap::new();
+        for (trip_id, seq, events) in trips {
+            groups.entry(seq).or_default().push((trip_id, events));
         }
         let mut routes = Vec::new();
         let mut stop_routes = vec![Vec::new(); stops.len()];
         for (seq, mut trip_list) in groups {
             // Sort trips by departure at the first stop (non-overtaking assumed).
-            trip_list.sort_by_key(|t| t[0].dep);
+            trip_list.sort_by_key(|t| t.1[0].dep);
             let n_stops = seq.len();
             let mut events = Vec::with_capacity(trip_list.len() * n_stops);
-            for t in &trip_list {
+            let mut trip_ids = Vec::with_capacity(trip_list.len());
+            for (id, t) in &trip_list {
                 events.extend_from_slice(t);
+                trip_ids.push(id.clone());
             }
             let r = routes.len() as u32;
             for (pos, &s) in seq.iter().enumerate() {
                 stop_routes[s as usize].push((r, pos as u32));
             }
-            routes.push(Route { stops: seq, n_stops, events });
+            routes.push(Route { stops: seq, n_stops, events, trip_ids });
         }
 
         let transfers = build_transfers(&stops, transfer_radius_m);
 
         Ok(Timetable { stops, stop_index, routes, stop_routes, transfers })
+    }
+
+    /// Apply a GTFS-Realtime `FeedMessage` (raw protobuf bytes) to this
+    /// timetable: per-stop delays (propagated downstream), absolute times, and
+    /// trip cancellations. Returns the number of trips updated. Requires the
+    /// `gtfs-rt` feature and trips that carry their GTFS `trip_id` (i.e. a
+    /// timetable built with [`from_gtfs`](Self::from_gtfs)).
+    ///
+    /// In the rare case a delay makes trips overtake within a route, the route
+    /// is re-sorted by first-stop departure; a residual overtaking can only make
+    /// a query mildly conservative, never incorrect.
+    #[cfg(feature = "gtfs-rt")]
+    pub fn apply_realtime(&mut self, feed_bytes: &[u8]) -> usize {
+        let updates = crate::rt::parse_feed(feed_bytes);
+        let mut loc: HashMap<String, (usize, usize)> = HashMap::new();
+        for (ri, r) in self.routes.iter().enumerate() {
+            for (ti, id) in r.trip_ids.iter().enumerate() {
+                if !id.is_empty() {
+                    loc.insert(id.clone(), (ri, ti));
+                }
+            }
+        }
+
+        let mut applied = 0;
+        let mut dirty: std::collections::HashSet<usize> = Default::default();
+        for up in &updates {
+            let Some(&(ri, ti)) = loc.get(&up.trip_id) else { continue };
+            applied += 1;
+            dirty.insert(ri);
+            let n_stops = self.routes[ri].n_stops;
+            if up.canceled {
+                for pos in 0..n_stops {
+                    let e = self.routes[ri].ev_mut(ti, pos);
+                    e.arr = INF;
+                    e.dep = INF;
+                }
+                continue;
+            }
+            // Pre-copy this route's stop ids to avoid aliasing self while mutating.
+            let stop_ids: Vec<String> = self.routes[ri]
+                .stops
+                .iter()
+                .map(|&s| self.stops[s as usize].id.clone())
+                .collect();
+            let mut cur_delay = 0i32;
+            let mut have = false;
+            #[allow(clippy::needless_range_loop)] // pos also drives ev_mut / stop_seq
+            for pos in 0..n_stops {
+                if let Some(u) = up.stops.iter().find(|u| {
+                    u.stop_id.as_deref() == Some(stop_ids[pos].as_str())
+                        || u.stop_seq == Some(pos as u32 + 1)
+                }) {
+                    let base = self.routes[ri].ev(ti, pos);
+                    if let Some(d) = u.dep_delay {
+                        cur_delay = d;
+                        have = true;
+                    } else if let Some(d) = u.arr_delay {
+                        cur_delay = d;
+                        have = true;
+                    } else if let Some(t) = u.dep_time {
+                        cur_delay = t as i32 - base.dep;
+                        have = true;
+                    } else if let Some(t) = u.arr_time {
+                        cur_delay = t as i32 - base.arr;
+                        have = true;
+                    }
+                }
+                if have {
+                    let e = self.routes[ri].ev_mut(ti, pos);
+                    e.arr = e.arr.saturating_add(cur_delay);
+                    e.dep = e.dep.saturating_add(cur_delay);
+                }
+            }
+        }
+        for ri in dirty {
+            self.routes[ri].resort();
+        }
+        applied
     }
 }
 
@@ -460,8 +567,8 @@ fn read_trip_services(dir: &Path) -> Result<HashMap<String, String>, GtfsError> 
     Ok(map)
 }
 
-/// Trips active on `date`, as `(stop_sequence, events)` pairs.
-type ActiveTrip = (Vec<u32>, Vec<StopEvent>);
+/// Trips active on `date`, as `(trip_id, stop_sequence, events)` tuples.
+type ActiveTrip = (String, Vec<u32>, Vec<StopEvent>);
 
 fn read_stop_times(
     dir: &Path,
@@ -497,14 +604,14 @@ fn read_stop_times(
     }
 
     let mut out = Vec::new();
-    for (_trip, mut rows) in by_trip {
+    for (trip, mut rows) in by_trip {
         rows.sort_by_key(|r| r.0); // by stop_sequence
         if rows.len() < 2 {
             continue;
         }
         let stops = rows.iter().map(|r| r.1).collect();
         let events = rows.iter().map(|r| r.2).collect();
-        out.push((stops, events));
+        out.push((trip, stops, events));
     }
     Ok(out)
 }
@@ -613,7 +720,8 @@ mod tests {
             for (pos, &s) in seq.iter().enumerate() {
                 stop_routes[s as usize].push((r, pos as u32));
             }
-            routes.push(Route { stops: seq, n_stops, events });
+            let trip_ids = vec![String::new(); trips.len()];
+            routes.push(Route { stops: seq, n_stops, events, trip_ids });
         }
         let transfers = build_transfers(&stops, 300.0);
         Timetable { stops, stop_index, routes, stop_routes, transfers }
@@ -663,6 +771,68 @@ mod tests {
         assert_eq!(tt.raptor(&[(0, 28800)], 1, INF)[2], INF);
         // Two trips: C at 08:25.
         assert_eq!(tt.raptor(&[(0, 28800)], 2, INF)[2], 30300);
+    }
+
+    #[cfg(feature = "gtfs-rt")]
+    #[test]
+    fn realtime_delay_shifts_arrival() {
+        // A→B→C one trip; tag it "T1" so a real-time delay can target it.
+        let stops = vec![stop("A", 0.0, 0.0), stop("B", 1.0, 0.0), stop("C", 2.0, 0.0)];
+        let mut tt = make(
+            vec![(vec![0, 1, 2], vec![vec![ev(28800, 28800), ev(29400, 29400), ev(30000, 30000)]])],
+            stops,
+        );
+        tt.routes[0].trip_ids[0] = "T1".into();
+
+        // Without RT: depart A 08:00 ⇒ C at 08:20.
+        assert_eq!(tt.raptor(&[(0, 28800)], 2, INF)[2], 30000);
+
+        // Build a feed delaying trip T1 by 180 s from stop B onward.
+        let feed = {
+            fn vi(v: u64, o: &mut Vec<u8>) {
+                let mut v = v;
+                loop {
+                    let mut b = (v & 0x7f) as u8;
+                    v >>= 7;
+                    if v != 0 {
+                        b |= 0x80;
+                    }
+                    o.push(b);
+                    if v == 0 {
+                        break;
+                    }
+                }
+            }
+            fn bf(f: u64, p: &[u8], o: &mut Vec<u8>) {
+                vi((f << 3) | 2, o);
+                vi(p.len() as u64, o);
+                o.extend_from_slice(p);
+            }
+            fn vf(f: u64, v: u64, o: &mut Vec<u8>) {
+                vi(f << 3, o);
+                vi(v, o);
+            }
+            let mut dep = Vec::new();
+            vf(1, 180, &mut dep); // delay = 180
+            let mut stu = Vec::new();
+            bf(4, b"B", &mut stu);
+            bf(3, &dep, &mut stu);
+            let mut td = Vec::new();
+            bf(1, b"T1", &mut td);
+            let mut tu = Vec::new();
+            bf(1, &td, &mut tu);
+            bf(2, &stu, &mut tu);
+            let mut ent = Vec::new();
+            bf(3, &tu, &mut ent);
+            let mut feed = Vec::new();
+            bf(2, &ent, &mut feed);
+            feed
+        };
+
+        let applied = tt.apply_realtime(&feed);
+        assert_eq!(applied, 1);
+        // Delay propagates from B onward: C now arrives at 08:20 + 180 s.
+        assert_eq!(tt.raptor(&[(0, 28800)], 2, INF)[2], 30180);
     }
 
     #[test]

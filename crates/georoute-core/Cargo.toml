@@ -7,6 +7,11 @@ authors.workspace = true
 repository.workspace = true
 description = "Core graph, routing algorithms, isochrones and accessibility metrics for georoute"
 
+[features]
+# Optional GTFS-Realtime support (hand-rolled protobuf decode; no extra deps,
+# no network — the caller supplies feed bytes). Off by default.
+gtfs-rt = []
+
 [dependencies]
 thiserror.workspace = true
 rayon.workspace = true
