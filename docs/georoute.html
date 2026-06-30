@@ -349,14 +349,14 @@ curl <span class="g">"localhost:8080/isochrone?from=-70.65,-33.44&amp;minutes=10
         <p>El 2SFCA multimodal ya mide acceso con tiempos de transporte público
         (búsqueda desde la oferta); un RAPTOR de tiempo inverso daría la dirección
         exacta persona→hospital, asimétrica en el tiempo con el transporte.</p></div>
-      <div class="fcard"><div class="tag">Modelo</div>
-        <h4>Isócronas de borde cóncavo</h4>
-        <p>Reemplazar el convex hull por alpha-shapes para polígonos ajustados a
-        costas, quebradas y calles sin salida.</p></div>
-      <div class="fcard"><div class="tag">Método</div>
-        <h4>2SFCA gaussiano (E2SFCA)</h4>
-        <p>Decaimiento por distancia en lugar de un radio binario, para scores de
-        accesibilidad más finos y comparables con la literatura.</p></div>
+      <div class="fcard"><div class="tag">Escala</div>
+        <h4>Orden de contracción del CH</h4>
+        <p>Reducir el +98% de aristas extra del CH actual con un orden más
+        cuidado, y soportar restricciones <i>via</i>-vía.</p></div>
+      <div class="fcard"><div class="tag">Integración</div>
+        <h4>Tiempo real por red (GTFS-RT pull)</h4>
+        <p>Hoy el feed RT se provee como archivo local; un conector opcional que
+        lo refresque desde el endpoint del operador cerraría el ciclo en vivo.</p></div>
       <div class="fcard"><div class="tag">Escala</div>
         <h4>Mejor orden de contracción</h4>
         <p>Reducir el +98% de aristas extra del CH actual con un orden más

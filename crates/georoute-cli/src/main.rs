@@ -146,6 +146,9 @@ enum Command {
         /// Comma-separated minute cutoffs, e.g. "10,20,30".
         #[arg(long)]
         minutes: String,
+        /// Concave-hull cell size in meters (tighter than the convex default).
+        #[arg(long)]
+        concave: Option<f64>,
     },
     /// Origin–destination travel-time matrix (minutes), as CSV to stdout.
     Matrix {
@@ -206,7 +209,9 @@ fn main() -> Result<()> {
             graph, gtfs, date, &from, &departure, to, max_minutes, max_transfers, rt,
         ),
         Command::Ch { graph, metric, turns, output } => cmd_ch(graph, &metric, turns, output),
-        Command::Isochrone { graph, from, minutes } => cmd_isochrone(graph, &from, &minutes),
+        Command::Isochrone { graph, from, minutes, concave } => {
+            cmd_isochrone(graph, &from, &minutes, concave)
+        }
         Command::Matrix { graph, origins, destinations } => {
             cmd_matrix(graph, origins, destinations)
         }
@@ -507,7 +512,7 @@ fn cmd_ch(graph: PathBuf, metric: &str, turns: bool, output: PathBuf) -> Result<
     Ok(())
 }
 
-fn cmd_isochrone(graph: PathBuf, from: &str, minutes: &str) -> Result<()> {
+fn cmd_isochrone(graph: PathBuf, from: &str, minutes: &str, concave: Option<f64>) -> Result<()> {
     let g = load_graph(&graph)?;
     let src = snap(&g, parse_coord(from)?)?;
     let cutoffs: Vec<f64> = minutes
@@ -515,12 +520,53 @@ fn cmd_isochrone(graph: PathBuf, from: &str, minutes: &str) -> Result<()> {
         .map(|m| m.trim().parse::<f64>().map(|v| v * 60.0))
         .collect::<Result<_, _>>()
         .map_err(|_| anyhow!("invalid --minutes list: {minutes}"))?;
+
+    if let Some(cell_m) = concave {
+        emit_concave_isochrones(&g, src, &cutoffs, cell_m);
+        return Ok(());
+    }
     let isos = isochrones(&g, src, &cutoffs);
     for iso in &isos {
         eprintln!("  {:.0} min: {} nodes reached", iso.cutoff_s / 60.0, iso.reached_nodes);
     }
     println!("{}", isochrones_to_geojson(&isos));
     Ok(())
+}
+
+/// Concave-hull isochrones: one one-to-all, then a grid hull per cutoff,
+/// emitted as a GeoJSON FeatureCollection of MultiPolygons (largest band first).
+fn emit_concave_isochrones(g: &Graph, src: u32, cutoffs: &[f64], cell_m: f64) {
+    use georoute_core::algo::one_to_all;
+    use georoute_core::geo::concave_hull_grid;
+    let cell_deg = cell_m / 111_320.0;
+    let max_cut = cutoffs.iter().cloned().fold(0.0_f64, f64::max);
+    let dist = one_to_all(g, src, Some(max_cut));
+
+    let mut sorted: Vec<f64> = cutoffs.to_vec();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    let mut features = Vec::new();
+    for cut in sorted {
+        let pts: Vec<[f64; 2]> = (0..g.num_nodes())
+            .filter(|&i| dist[i] <= cut)
+            .map(|i| g.coord(i as u32))
+            .collect();
+        let rings = concave_hull_grid(&pts, cell_deg);
+        eprintln!("  {:.0} min: {} nodes, {} ring(s)", cut / 60.0, pts.len(), rings.len());
+        let polys: Vec<String> = rings
+            .iter()
+            .map(|r| {
+                let cs: Vec<String> =
+                    r.iter().map(|p| format!("[{:.6},{:.6}]", p[0], p[1])).collect();
+                format!("[[{}]]", cs.join(","))
+            })
+            .collect();
+        features.push(format!(
+            r#"{{"type":"Feature","properties":{{"minutes":{:.2}}},"geometry":{{"type":"MultiPolygon","coordinates":[{}]}}}}"#,
+            cut / 60.0,
+            polys.join(",")
+        ));
+    }
+    println!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","));
 }
 
 fn cmd_matrix(graph: PathBuf, origins: PathBuf, destinations: PathBuf) -> Result<()> {

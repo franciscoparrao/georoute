@@ -20,7 +20,7 @@ Smelt, Anvil, Cantus, Criterium).
 | Contraction Hierarchies | `ch` | preprocess for ~180× faster queries (`--turns` for turn-aware) |
 | Public transport (GTFS) | `transit` | RAPTOR earliest-arrival reachability with transfers |
 | Door-to-door multimodal | `multimodal` | walk → transit → walk, combined reachability/isochrone |
-| Isochrones | `isochrone` | reachability polygons per time cutoff |
+| Isochrones | `isochrone` | reachability polygons (convex or `--concave` hull) |
 | Origin–destination matrix | `matrix` | parallel one-to-all (Rayon) |
 | Spatial accessibility (2SFCA) | `access` | two-step floating catchment area (car/foot or transit) |
 

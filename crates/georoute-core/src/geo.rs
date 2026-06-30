@@ -67,9 +67,129 @@ pub fn convex_hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
     hull
 }
 
+/// Concave hull of a point set via a uniform grid, returning the boundary
+/// ring(s) of the region covered by occupied cells.
+///
+/// Each `[lon, lat]` point marks the cell of side `cell_deg` it falls in; the
+/// outline is the set of cell edges adjacent to an empty cell, stitched into
+/// closed rings. Unlike [`convex_hull`], this hugs concavities (coastlines,
+/// dead-end valleys) and can return several disjoint rings — at the cost of an
+/// axis-aligned, resolution-dependent boundary. Returns an empty `Vec` if no
+/// points are given.
+pub fn concave_hull_grid(points: &[[f64; 2]], cell_deg: f64) -> Vec<Vec<[f64; 2]>> {
+    use std::collections::{HashMap, HashSet};
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let cell = cell_deg.max(1e-9);
+    let occ: HashSet<(i64, i64)> = points
+        .iter()
+        .map(|p| ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64))
+        .collect();
+
+    // Boundary edges as integer corner-pairs; a cell side is on the boundary if
+    // the neighboring cell across it is empty. Corners are shared exactly.
+    let mut adj: HashMap<(i64, i64), Vec<(i64, i64)>> = HashMap::new();
+    let mut add_edge = |a: (i64, i64), b: (i64, i64)| {
+        adj.entry(a).or_default().push(b);
+        adj.entry(b).or_default().push(a);
+    };
+    for &(gx, gy) in &occ {
+        if !occ.contains(&(gx - 1, gy)) {
+            add_edge((gx, gy), (gx, gy + 1)); // left
+        }
+        if !occ.contains(&(gx + 1, gy)) {
+            add_edge((gx + 1, gy), (gx + 1, gy + 1)); // right
+        }
+        if !occ.contains(&(gx, gy - 1)) {
+            add_edge((gx, gy), (gx + 1, gy)); // bottom
+        }
+        if !occ.contains(&(gx, gy + 1)) {
+            add_edge((gx, gy + 1), (gx + 1, gy + 1)); // top
+        }
+    }
+
+    // Stitch edges into closed rings by walking the adjacency, consuming edges.
+    let mut used: HashSet<((i64, i64), (i64, i64))> = HashSet::new();
+    let key = |a: (i64, i64), b: (i64, i64)| if a <= b { (a, b) } else { (b, a) };
+    let mut rings = Vec::new();
+    let corners: Vec<(i64, i64)> = adj.keys().copied().collect();
+    for &start in &corners {
+        loop {
+            // Find an unused edge leaving `start`.
+            let Some(&next) =
+                adj[&start].iter().find(|&&n| !used.contains(&key(start, n)))
+            else {
+                break;
+            };
+            // Walk the ring.
+            let mut ring = vec![start];
+            used.insert(key(start, next));
+            let mut cur = next;
+            let mut prev = start;
+            while cur != start {
+                ring.push(cur);
+                let nxt = adj[&cur]
+                    .iter()
+                    .copied()
+                    .find(|&n| n != prev && !used.contains(&key(cur, n)))
+                    .or_else(|| adj[&cur].iter().copied().find(|&n| !used.contains(&key(cur, n))));
+                match nxt {
+                    Some(n) => {
+                        used.insert(key(cur, n));
+                        prev = cur;
+                        cur = n;
+                    }
+                    None => break,
+                }
+            }
+            if ring.len() >= 3 {
+                ring.push(start); // close
+                rings.push(ring.iter().map(|&(cx, cy)| [cx as f64 * cell, cy as f64 * cell]).collect());
+            }
+        }
+    }
+    rings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shoelace area of a closed ring (absolute, in coordinate units²).
+    fn area(ring: &[[f64; 2]]) -> f64 {
+        let mut a = 0.0;
+        for w in ring.windows(2) {
+            a += w[0][0] * w[1][1] - w[1][0] * w[0][1];
+        }
+        a.abs() / 2.0
+    }
+
+    #[test]
+    fn concave_hull_hugs_an_l_shape() {
+        // A dense L-shaped cloud: the convex hull fills the missing quadrant,
+        // the concave hull does not, so its area is clearly smaller (the cell
+        // margin is negligible at this resolution).
+        let mut pts = Vec::new();
+        for i in 0..=100 {
+            for j in 0..=100 {
+                let (x, y) = (i as f64, j as f64);
+                if x <= 40.0 || y <= 40.0 {
+                    pts.push([x, y]);
+                }
+            }
+        }
+        let convex = area(&convex_hull(&pts));
+        let rings = concave_hull_grid(&pts, 1.0);
+        assert!(!rings.is_empty());
+        let concave: f64 = rings.iter().map(|r| area(r)).sum();
+        assert!(concave < convex, "concave {concave} should be < convex {convex}");
+    }
+
+    #[test]
+    fn concave_hull_empty_input() {
+        assert!(concave_hull_grid(&[], 1.0).is_empty());
+    }
 
     #[test]
     fn haversine_known_distance() {

@@ -58,7 +58,7 @@ salud, admisión) y equidad en Chile.
       apply_realtime aplica TripUpdates (atrasos propagados, cancelaciones).
       CLI `transit/multimodal --rt feed.pb`. Offline by default: el usuario
       provee el .pb. Validado: bus atrasado → RAPTOR rerutea a pie.
-- [ ] (v0.2) rRAPTOR (dirección demanda→oferta); concave-hull isócronas; E2SFCA
+- [ ] (v0.2) rRAPTOR (dirección demanda→oferta); (hechas: E2SFCA, concave-hull); rRAPTOR
       (decaimiento gaussiano); PyO3 + WASM. Mejorar orden contracción CH.
 
 ## Arquitectura tentativa
