@@ -96,50 +96,81 @@ pub struct AccessScore {
 /// Step 1: for each supply `j`, ratio `Rj = capacity_j / Σ demand within Tj`.
 /// Step 2: for each demand `i`, `Ai = Σ Rj` over supplies within `Ti`.
 ///
+/// Uses a binary (step) catchment. For distance-decay weighting (E2SFCA) see
+/// [`two_sfca_decay`].
+pub fn two_sfca(g: &Graph, demand: &[Place], supply: &[Place], catchment_s: f64) -> Vec<AccessScore> {
+    two_sfca_decay(g, demand, supply, catchment_s, Decay::Step)
+}
+
+/// Distance-decay weighting for the enhanced 2SFCA (E2SFCA). A weight in
+/// `[0, 1]` is applied to both the population a supply serves and the ratio a
+/// demand point receives, falling off with travel time inside the catchment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decay {
+    /// Classic binary catchment: weight 1 inside, 0 outside.
+    Step,
+    /// Normalized Gaussian (the standard E2SFCA kernel): smooth 1 → 0.
+    Gaussian,
+    /// Linear falloff: `1 − t/catchment`.
+    Linear,
+}
+
+impl Decay {
+    /// Weight for travel time `t` under catchment `c` (both seconds).
+    #[inline]
+    pub fn weight(self, t: f64, c: f64) -> f64 {
+        if t > c {
+            return 0.0;
+        }
+        match self {
+            Decay::Step => 1.0,
+            Decay::Linear => 1.0 - t / c,
+            // Normalized Gaussian: W(0)=1, W(c)=0 (Luo & Qi 2009).
+            Decay::Gaussian => {
+                let k = (-0.5f64).exp();
+                ((-0.5 * (t / c).powi(2)).exp() - k) / (1.0 - k)
+            }
+        }
+    }
+}
+
+/// Two-step floating catchment area with a configurable distance-[`Decay`].
+///
 /// The supply side drives the search: one one-to-all per supply node, run in
 /// parallel, gives the times from each service to all demand origins.
-pub fn two_sfca(
+pub fn two_sfca_decay(
     g: &Graph,
     demand: &[Place],
     supply: &[Place],
     catchment_s: f64,
+    decay: Decay,
 ) -> Vec<AccessScore> {
-    // Step 1 — supply-to-demand ratio for each service, plus the per-demand
-    // contributions it makes. Computed independently per supply, in parallel.
+    // Step 1 — weighted supply-to-demand ratio for each service.
     let per_supply: Vec<(f64, Vec<f64>)> = supply
         .par_iter()
         .map(|s| {
             let dist = one_to_all(g, s.node, Some(catchment_s));
-            let within: Vec<f64> = demand
-                .iter()
-                .map(|d| dist[d.node as usize])
-                .collect();
+            let within: Vec<f64> = demand.iter().map(|d| dist[d.node as usize]).collect();
             let pop_sum: f64 = demand
                 .iter()
                 .zip(&within)
-                .filter(|&(_, &t)| t <= catchment_s)
-                .map(|(d, _)| d.value)
+                .map(|(d, &t)| d.value * decay.weight(t, catchment_s))
                 .sum();
             let ratio = if pop_sum > 0.0 { s.value / pop_sum } else { 0.0 };
             (ratio, within)
         })
         .collect();
 
-    // Step 2 — sum the ratios of every supply that reaches each demand point.
+    // Step 2 — weighted sum of the ratios of every supply reaching each demand.
     demand
         .iter()
         .enumerate()
         .map(|(i, d)| {
             let access: f64 = per_supply
                 .iter()
-                .filter(|(_, within)| within[i] <= catchment_s)
-                .map(|(ratio, _)| ratio)
+                .map(|(ratio, within)| ratio * decay.weight(within[i], catchment_s))
                 .sum();
-            AccessScore {
-                id: d.id.clone(),
-                coord: d.coord,
-                access,
-            }
+            AccessScore { id: d.id.clone(), coord: d.coord, access }
         })
         .collect()
 }
@@ -166,6 +197,36 @@ mod tests {
         assert_eq!(m[0].len(), 2);
         assert!((m[0][0] - 1.0).abs() < 1e-9); // 0->1
         assert!((m[0][1] - 2.0).abs() < 1e-9); // 0->3
+    }
+
+    #[test]
+    fn decay_weights_are_well_behaved() {
+        for d in [Decay::Step, Decay::Gaussian, Decay::Linear] {
+            assert!((d.weight(0.0, 100.0) - 1.0).abs() < 1e-9, "W(0) should be 1");
+            assert_eq!(d.weight(150.0, 100.0), 0.0, "outside catchment ⇒ 0");
+        }
+        // Gaussian and linear decay strictly between the endpoints.
+        let g = Decay::Gaussian.weight(50.0, 100.0);
+        assert!(g > 0.0 && g < 1.0, "midpoint Gaussian weight {g}");
+        assert!((Decay::Linear.weight(50.0, 100.0) - 0.5).abs() < 1e-9);
+        assert_eq!(Decay::Step.weight(50.0, 100.0), 1.0);
+    }
+
+    #[test]
+    fn gaussian_e2sfca_downweights_distant_demand() {
+        let g = square_graph();
+        // Hospital at node 0; demand at node 0 (t=0) and node 1 (t=1).
+        let supply = vec![place("h", 0, g.coord(0), 100.0)];
+        let demand =
+            vec![place("near", 0, g.coord(0), 10.0), place("far", 1, g.coord(1), 10.0)];
+        // Step: both within 2s ⇒ pop_sum 20, ratio 5, both get 5.
+        let step = two_sfca_decay(&g, &demand, &supply, 2.0, Decay::Step);
+        assert!((step[0].access - 5.0).abs() < 1e-9);
+        assert!((step[1].access - 5.0).abs() < 1e-9);
+        // Gaussian: the far demand is down-weighted, so the near point — which
+        // the hospital reaches at t=0 (weight 1) — gets more access than the far.
+        let gauss = two_sfca_decay(&g, &demand, &supply, 2.0, Decay::Gaussian);
+        assert!(gauss[0].access > gauss[1].access, "{gauss:?}");
     }
 
     #[test]

@@ -13,6 +13,7 @@
 
 use rayon::prelude::*;
 
+use crate::accessibility::Decay;
 use crate::algo::{one_to_all, one_to_all_multi};
 use crate::graph::Graph;
 use crate::index::SpatialIndex;
@@ -231,6 +232,7 @@ impl<'a> Multimodal<'a> {
         departure_s: f64,
         catchment_s: f64,
         max_rounds: usize,
+        decay: Decay,
     ) -> Vec<f64> {
         // Snap demand points to street nodes once.
         let demand_node: Vec<u32> = demand
@@ -238,7 +240,7 @@ impl<'a> Multimodal<'a> {
             .map(|(c, _)| self.idx.snap(*c).map(|s| endpoint_node(self.idx, &s)).unwrap_or(u32::MAX))
             .collect();
 
-        // Step 1: per-supply ratio + its door-to-door time to each demand point.
+        // Step 1: per-supply weighted ratio + door-to-door time to each demand.
         let per_supply: Vec<(f64, Vec<f64>)> = supply
             .par_iter()
             .map(|&(coord, capacity)| {
@@ -250,22 +252,17 @@ impl<'a> Multimodal<'a> {
                 let pop: f64 = demand
                     .iter()
                     .zip(&times)
-                    .filter(|&(_, &t)| t <= catchment_s)
-                    .map(|((_, p), _)| *p)
+                    .map(|((_, p), &t)| p * decay.weight(t, catchment_s))
                     .sum();
                 let ratio = if pop > 0.0 { capacity / pop } else { 0.0 };
                 (ratio, times)
             })
             .collect();
 
-        // Step 2: sum ratios of supplies reaching each demand point.
+        // Step 2: weighted sum of ratios of supplies reaching each demand.
         (0..demand.len())
             .map(|i| {
-                per_supply
-                    .iter()
-                    .filter(|(_, times)| times[i] <= catchment_s)
-                    .map(|(r, _)| r)
-                    .sum()
+                per_supply.iter().map(|(r, times)| r * decay.weight(times[i], catchment_s)).sum()
             })
             .collect()
     }
@@ -390,7 +387,7 @@ mod tests {
         // so each gets ratio 100 / (50+50) = 1.0.
         let supply = vec![([0.0, 0.0], 100.0)];
         let demand = vec![([0.001, 0.0], 50.0), ([0.019, 0.0], 50.0)];
-        let scores = mm.two_sfca(&demand, &supply, 28680.0, 1200.0, 3);
+        let scores = mm.two_sfca(&demand, &supply, 28680.0, 1200.0, 3, Decay::Step);
         assert_eq!(scores.len(), 2);
         assert!((scores[0] - 1.0).abs() < 1e-9, "{scores:?}");
         assert!((scores[1] - 1.0).abs() < 1e-9, "{scores:?}");

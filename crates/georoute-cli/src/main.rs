@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
-use georoute_core::accessibility::{od_matrix, snap_places_indexed, two_sfca};
+use georoute_core::accessibility::{od_matrix, snap_places_indexed, two_sfca_decay};
 use georoute_core::algo::{Metric, route_snapped};
 use georoute_core::ch::{Ch, ChScratch, StoredCh, TurnCh};
 use georoute_core::index::SpatialIndex;
@@ -183,6 +183,9 @@ enum Command {
         /// Departure time "HH:MM[:SS]" for transit catchments (multimodal mode).
         #[arg(long, default_value = "08:00")]
         departure: String,
+        /// Distance decay: step (binary), gaussian (E2SFCA), or linear.
+        #[arg(long, default_value = "step")]
+        decay: String,
     },
 }
 
@@ -207,9 +210,11 @@ fn main() -> Result<()> {
         Command::Matrix { graph, origins, destinations } => {
             cmd_matrix(graph, origins, destinations)
         }
-        Command::Access { graph, demand, supply, minutes, max_snap, gtfs, date, departure } => {
-            cmd_access(graph, demand, supply, minutes, max_snap, gtfs, date, &departure)
-        }
+        Command::Access {
+            graph, demand, supply, minutes, max_snap, gtfs, date, departure, decay,
+        } => cmd_access(
+            graph, demand, supply, minutes, max_snap, gtfs, date, &departure, &decay,
+        ),
     }
 }
 
@@ -556,7 +561,15 @@ fn cmd_access(
     gtfs: Option<PathBuf>,
     date: Option<i32>,
     departure: &str,
+    decay: &str,
 ) -> Result<()> {
+    use georoute_core::accessibility::Decay;
+    let decay = match decay {
+        "step" | "binary" => Decay::Step,
+        "gaussian" | "e2sfca" => Decay::Gaussian,
+        "linear" => Decay::Linear,
+        other => bail!("unknown decay '{other}' (use step, gaussian or linear)"),
+    };
     let g = load_graph(&graph)?;
     let idx = SpatialIndex::build(&g);
     let demand_raw = read_places(&demand)?;
@@ -583,7 +596,7 @@ fn cmd_access(
             s.len(),
             minutes
         );
-        let scores = mm.two_sfca(&d, &s, dep, minutes * 60.0, 4);
+        let scores = mm.two_sfca(&d, &s, dep, minutes * 60.0, 4, decay);
         println!("id,lon,lat,access");
         for ((id, c, _), access) in demand_raw.iter().zip(&scores) {
             println!("{},{:.6},{:.6},{:.6e}", id, c[0], c[1], access);
@@ -599,8 +612,13 @@ fn cmd_access(
     if demand.is_empty() || supply.is_empty() {
         bail!("need at least one demand and one supply point after snapping");
     }
-    eprintln!("2SFCA: {} demand, {} supply, {:.0} min catchment", demand.len(), supply.len(), minutes);
-    let scores = two_sfca(&g, &demand, &supply, minutes * 60.0);
+    eprintln!(
+        "2SFCA ({decay:?}): {} demand, {} supply, {:.0} min catchment",
+        demand.len(),
+        supply.len(),
+        minutes
+    );
+    let scores = two_sfca_decay(&g, &demand, &supply, minutes * 60.0, decay);
     println!("id,lon,lat,access");
     for s in &scores {
         println!("{},{:.6},{:.6},{:.6e}", s.id, s.coord[0], s.coord[1], s.access);
