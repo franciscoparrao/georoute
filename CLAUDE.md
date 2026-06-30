@@ -58,8 +58,12 @@ salud, admisión) y equidad en Chile.
       apply_realtime aplica TripUpdates (atrasos propagados, cancelaciones).
       CLI `transit/multimodal --rt feed.pb`. Offline by default: el usuario
       provee el .pb. Validado: bus atrasado → RAPTOR rerutea a pie.
-- [ ] (v0.2) rRAPTOR (dirección demanda→oferta); (hechas: E2SFCA, concave-hull); rRAPTOR
-      (decaimiento gaussiano); PyO3 + WASM. Mejorar orden contracción CH.
+- [x] (v0.2) E2SFCA decaimiento gaussiano/lineal (`accessibility.rs::Decay`,
+      `two_sfca_decay`); CLI `access --decay`. También en multimodal.
+- [x] (v0.2) Isócronas de borde cóncavo (`geo.rs::concave_hull_grid`); CLI
+      `isochrone --concave <metros>` → MultiPolygon GeoJSON.
+- [ ] (v0.2) rRAPTOR (dirección demanda→oferta); PyO3 + WASM;
+      mejorar orden contracción CH; GTFS-RT pull por red opcional.
 
 ## Arquitectura tentativa
 - `georoute-core`: grafo, algoritmos de caminos, isócronas.
