@@ -46,8 +46,12 @@ salud, admisión) y equidad en Chile.
       transit (RAPTOR) → walk, como una caminata multi-fuente final sembrada en
       el origen + cada parada alcanzada. `one_to_all_multi`, `Timetable::from_raw`.
       CLI `multimodal` (tiempo A→B o isócrona GeoJSON). Toma el mín walk-only vs transit.
-- [ ] (v0.2) Reconstrucción de itinerario multimodal (qué bus/transbordo);
-      concave-hull isócronas; E2SFCA; PyO3 + WASM. Mejorar orden contracción CH.
+- [x] (v0.2) Reconstrucción de itinerario multimodal: RAPTOR con punteros de
+      viaje (`raptor_journey`, `Journey::trace`, `StopLeg`); `Multimodal::itinerary`
+      ensambla piernas Walk/Ride/Transfer. CLI `multimodal --to` da JSON de piernas
+      con paradas y horarios. Fallback a caminata si el "viaje" no tiene Ride.
+- [ ] (v0.2) 2SFCA multimodal (tiempos en transporte público); concave-hull
+      isócronas; E2SFCA; PyO3 + WASM. Mejorar orden contracción CH.
 
 ## Arquitectura tentativa
 - `georoute-core`: grafo, algoritmos de caminos, isócronas.

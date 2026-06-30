@@ -35,6 +35,66 @@ pub struct Stop {
     pub lat: f64,
 }
 
+/// How a stop's best arrival was achieved (RAPTOR back-pointer).
+#[derive(Debug, Clone, Copy)]
+enum Ptr {
+    None,
+    /// An access/source stop (reached by walking from the origin).
+    Source,
+    /// Boarded a trip at `board` departing `depart`, alighting here at `arrive`.
+    Ride { board: u32, depart: i32, arrive: i32 },
+    /// Walked here from another stop in `walk_s` seconds.
+    Transfer { from: u32, walk_s: i32 },
+}
+
+/// One leg of a reconstructed transit itinerary (between stops).
+#[derive(Debug, Clone, Copy)]
+pub enum StopLeg {
+    /// A ride from `board` to `alight`, departing/arriving at the given seconds.
+    Ride { board: u32, alight: u32, depart_s: i32, arrive_s: i32 },
+    /// A foot transfer between two stops.
+    Transfer { from: u32, to: u32, walk_s: i32 },
+}
+
+/// Journey back-pointers from a RAPTOR run, used to reconstruct itineraries.
+pub struct Journey {
+    ptr: Vec<Ptr>,
+}
+
+impl Journey {
+    /// Whether `stop` was reached at all.
+    pub fn reached(&self, stop: u32) -> bool {
+        !matches!(self.ptr[stop as usize], Ptr::None)
+    }
+
+    /// Trace the legs from the source stop to `target`, in travel order.
+    /// Returns `(source_stop, legs)`; `legs` is empty if `target` is itself a
+    /// source. Returns `None` if `target` was not reached.
+    pub fn trace(&self, target: u32) -> Option<(u32, Vec<StopLeg>)> {
+        if matches!(self.ptr[target as usize], Ptr::None) {
+            return None;
+        }
+        let mut legs = Vec::new();
+        let mut cur = target;
+        loop {
+            match self.ptr[cur as usize] {
+                Ptr::Source => break,
+                Ptr::None => return None,
+                Ptr::Ride { board, depart, arrive } => {
+                    legs.push(StopLeg::Ride { board, alight: cur, depart_s: depart, arrive_s: arrive });
+                    cur = board;
+                }
+                Ptr::Transfer { from, walk_s } => {
+                    legs.push(StopLeg::Transfer { from, to: cur, walk_s });
+                    cur = from;
+                }
+            }
+        }
+        legs.reverse();
+        Some((cur, legs))
+    }
+}
+
 /// One stop event on a trip: arrival and departure seconds since midnight
 /// (values may exceed 86400 for after-midnight service).
 #[derive(Debug, Clone, Copy)]
@@ -117,38 +177,41 @@ impl Timetable {
             .collect()
     }
 
-    /// Earliest-arrival RAPTOR query.
-    ///
-    /// `sources` are `(stop, time)` access points (e.g. walking arrivals at
-    /// nearby stops). Returns the earliest arrival time (seconds) at every stop
-    /// using at most `max_rounds` trips, capped at `max_arrival`. Unreachable
-    /// stops are [`INF`].
-    pub fn raptor(
+    /// Earliest-arrival RAPTOR query (arrival times only). See
+    /// [`Timetable::raptor_journey`] to also recover the itinerary.
+    pub fn raptor(&self, sources: &[(u32, i32)], max_rounds: usize, max_arrival: i32) -> Vec<i32> {
+        self.raptor_journey(sources, max_rounds, max_arrival).0
+    }
+
+    /// Earliest-arrival RAPTOR with **journey pointers** for itinerary
+    /// reconstruction. Returns the per-stop arrival times and a [`Journey`]
+    /// that can [`trace`](Journey::trace) the legs back to a source stop.
+    pub fn raptor_journey(
         &self,
         sources: &[(u32, i32)],
         max_rounds: usize,
         max_arrival: i32,
-    ) -> Vec<i32> {
+    ) -> (Vec<i32>, Journey) {
         let n = self.stops.len();
-        let mut best = vec![INF; n]; // τ* : earliest over all rounds
+        let mut best = vec![INF; n];
+        let mut ptr = vec![Ptr::None; n];
         let mut marked = vec![false; n];
         let mut any = false;
         for &(s, t) in sources {
             if t < best[s as usize] {
                 best[s as usize] = t;
+                ptr[s as usize] = Ptr::Source;
                 marked[s as usize] = true;
                 any = true;
             }
         }
         if !any {
-            return best;
+            return (best, Journey { ptr });
         }
 
         for _round in 0..max_rounds {
-            // τ_{k-1}: arrivals available for boarding this round.
-            let prev = best.clone();
+            let prev = best.clone(); // τ_{k-1}
 
-            // Collect routes to scan, at the earliest marked boarding position.
             let mut queue: HashMap<u32, u32> = HashMap::new();
             for s in 0..n as u32 {
                 if !marked[s as usize] {
@@ -160,50 +223,56 @@ impl Timetable {
                 marked[s as usize] = false;
             }
 
-            // Scan each route from its earliest boarding stop.
             for (&r, &start) in &queue {
                 let route = &self.routes[r as usize];
                 let mut trip: Option<usize> = None;
+                let mut board_pos = 0usize;
                 for pos in start as usize..route.n_stops {
                     let stop = route.stops[pos] as usize;
                     if let Some(t) = trip {
                         let arr = route.ev(t, pos).arr;
                         if arr < best[stop].min(max_arrival) {
                             best[stop] = arr;
+                            ptr[stop] = Ptr::Ride {
+                                board: route.stops[board_pos],
+                                depart: route.ev(t, board_pos).dep,
+                                arrive: arr,
+                            };
                             marked[stop] = true;
                         }
                     }
-                    // Can we (re)board an earlier trip here, using τ_{k-1}?
                     let avail = prev[stop];
                     if avail != INF {
                         let board = trip.is_none_or(|t| avail <= route.ev(t, pos).dep);
-                        if board && let Some(et) = route.earliest_trip(pos, avail)
-                            && trip.is_none_or(|t| et < t) {
-                                trip = Some(et);
-                            }
+                        if board
+                            && let Some(et) = route.earliest_trip(pos, avail)
+                            && trip.is_none_or(|t| et < t)
+                        {
+                            trip = Some(et);
+                            board_pos = pos;
+                        }
                     }
                 }
             }
 
-            // Relax foot transfers from improved stops.
-            let improved: Vec<u32> =
-                (0..n as u32).filter(|&s| marked[s as usize]).collect();
+            let improved: Vec<u32> = (0..n as u32).filter(|&s| marked[s as usize]).collect();
             for s in improved {
                 let base = best[s as usize];
                 for &(t, w) in &self.transfers[s as usize] {
                     let arr = base.saturating_add(w);
                     if arr < best[t as usize].min(max_arrival) {
                         best[t as usize] = arr;
+                        ptr[t as usize] = Ptr::Transfer { from: s, walk_s: w };
                         marked[t as usize] = true;
                     }
                 }
             }
 
             if !marked.iter().any(|&m| m) {
-                break; // converged
+                break;
             }
         }
-        best
+        (best, Journey { ptr })
     }
 
     /// Build a timetable directly from stops and grouped routes, bypassing

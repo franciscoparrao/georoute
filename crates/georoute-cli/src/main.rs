@@ -370,14 +370,49 @@ fn cmd_multimodal(
     let max_s = max_minutes * 60.0;
 
     if let Some(to) = to {
+        use georoute_core::multimodal::Leg;
         let dest = parse_coord(&to)?;
-        match mm.travel_time(origin, dest, dep, max_s, max_transfers) {
-            Some(t) => {
-                eprintln!("door-to-door: {:.1} min", t / 60.0);
-                println!("{{\"minutes\":{:.2}}}", t / 60.0);
-            }
-            None => bail!("destination not reachable within {max_minutes:.0} min"),
-        }
+        let it = mm
+            .itinerary(origin, dest, dep, max_s, max_transfers)
+            .ok_or_else(|| anyhow!("destination not reachable within {max_minutes:.0} min"))?;
+        eprintln!("door-to-door: {:.1} min, {} legs", it.total_s() / 60.0, it.legs.len());
+        let hhmm = |s: f64| format!("{:02}:{:02}", (s as i32 / 3600) % 24, (s as i32 / 60) % 60);
+        let legs: Vec<String> = it
+            .legs
+            .iter()
+            .map(|l| match l {
+                Leg::Walk { from, to, seconds } => {
+                    eprintln!("  walk {:.1} min", seconds / 60.0);
+                    format!(
+                        r#"{{"mode":"walk","minutes":{:.1},"from":[{:.6},{:.6}],"to":[{:.6},{:.6}]}}"#,
+                        seconds / 60.0, from[0], from[1], to[0], to[1]
+                    )
+                }
+                Leg::Ride { from_stop, to_stop, depart_s, arrive_s } => {
+                    eprintln!(
+                        "  ride {} → {}  {}–{}",
+                        tt.stops[*from_stop as usize].name,
+                        tt.stops[*to_stop as usize].name,
+                        hhmm(*depart_s as f64),
+                        hhmm(*arrive_s as f64)
+                    );
+                    format!(
+                        r#"{{"mode":"transit","from_stop":"{}","to_stop":"{}","depart":"{}","arrive":"{}"}}"#,
+                        tt.stops[*from_stop as usize].name.replace('"', "'"),
+                        tt.stops[*to_stop as usize].name.replace('"', "'"),
+                        hhmm(*depart_s as f64),
+                        hhmm(*arrive_s as f64)
+                    )
+                }
+            })
+            .collect();
+        println!(
+            r#"{{"total_minutes":{:.2},"depart":"{}","arrive":"{}","legs":[{}]}}"#,
+            it.total_s() / 60.0,
+            hhmm(it.depart_s),
+            hhmm(it.arrive_s),
+            legs.join(",")
+        );
     } else {
         let ring = mm.isochrone_ring(origin, dep, max_s, max_transfers);
         let coords: Vec<String> =

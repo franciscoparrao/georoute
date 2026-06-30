@@ -14,8 +14,31 @@
 use crate::algo::{one_to_all, one_to_all_multi};
 use crate::graph::Graph;
 use crate::index::SpatialIndex;
-use crate::transit::{INF, Timetable};
+use crate::transit::{INF, StopLeg, Timetable};
 use crate::{endpoint_node, geo::convex_hull};
+
+/// One leg of a door-to-door multimodal itinerary.
+#[derive(Debug, Clone)]
+pub enum Leg {
+    /// Walking between two `[lon, lat]` points.
+    Walk { from: [f64; 2], to: [f64; 2], seconds: f64 },
+    /// Riding transit from `from_stop` to `to_stop` (stop indices).
+    Ride { from_stop: u32, to_stop: u32, depart_s: i32, arrive_s: i32 },
+}
+
+/// A full door-to-door itinerary with absolute departure/arrival seconds.
+#[derive(Debug, Clone)]
+pub struct Itinerary {
+    pub legs: Vec<Leg>,
+    pub depart_s: f64,
+    pub arrive_s: f64,
+}
+
+impl Itinerary {
+    pub fn total_s(&self) -> f64 {
+        self.arrive_s - self.depart_s
+    }
+}
 
 /// A foot graph, its spatial index, and a transit timetable, with each stop
 /// pre-snapped onto the graph.
@@ -104,6 +127,90 @@ impl<'a> Multimodal<'a> {
         t.is_finite().then_some(t)
     }
 
+    /// Full leg-by-leg door-to-door itinerary from `origin` to `dest`, or
+    /// `None` if unreachable. Chooses the faster of walking the whole way or a
+    /// walk → transit → walk journey, and reconstructs every leg.
+    pub fn itinerary(
+        &self,
+        origin: [f64; 2],
+        dest: [f64; 2],
+        departure_s: f64,
+        max_s: f64,
+        max_rounds: usize,
+    ) -> Option<Itinerary> {
+        let onode = endpoint_node(self.idx, &self.idx.snap(origin)?);
+        let dnode = endpoint_node(self.idx, &self.idx.snap(dest)?);
+        let dep = departure_s as i32;
+
+        // Access walk, transit, and egress walk fields.
+        let access = one_to_all(self.g, onode, Some(max_s));
+        let mut sources = Vec::new();
+        for (i, &sn) in self.stop_node.iter().enumerate() {
+            if sn != u32::MAX && access[sn as usize].is_finite() {
+                sources.push((i as u32, dep + access[sn as usize] as i32));
+            }
+        }
+        let (arr, journey) = self.tt.raptor_journey(&sources, max_rounds, dep + max_s as i32);
+        let egress = one_to_all(self.g, dnode, Some(max_s)); // foot is symmetric
+
+        // Best transit egress stop (minimizing absolute arrival at dest).
+        let mut best_arrive = f64::INFINITY;
+        let mut best_e: Option<u32> = None;
+        for (i, &sn) in self.stop_node.iter().enumerate() {
+            if sn == u32::MAX || arr[i] == INF || !egress[sn as usize].is_finite() {
+                continue;
+            }
+            let total = arr[i] as f64 + egress[sn as usize];
+            if total < best_arrive {
+                best_arrive = total;
+                best_e = Some(i as u32);
+            }
+        }
+
+        // Walk-only option.
+        let direct = egress[onode as usize];
+        let direct_arrive = departure_s + direct;
+        let walk_only = || Itinerary {
+            legs: vec![Leg::Walk { from: origin, to: dest, seconds: direct }],
+            depart_s: departure_s,
+            arrive_s: direct_arrive,
+        };
+        if direct.is_finite() && best_e.is_none_or(|_| direct_arrive <= best_arrive) {
+            return Some(walk_only());
+        }
+
+        // Transit journey: access walk → traced legs → egress walk.
+        let e = best_e?;
+        let (s0, stop_legs) = journey.trace(e)?;
+        // A "transit" journey with no actual ride is just walking (it can edge
+        // out the direct walk only by sub-second integer-truncation noise).
+        if direct.is_finite() && !stop_legs.iter().any(|l| matches!(l, StopLeg::Ride { .. })) {
+            return Some(walk_only());
+        }
+        let coord = |s: u32| [self.tt.stops[s as usize].lon, self.tt.stops[s as usize].lat];
+        let mut legs = vec![Leg::Walk {
+            from: origin,
+            to: coord(s0),
+            seconds: (arr[s0 as usize] - dep) as f64,
+        }];
+        for leg in stop_legs {
+            match leg {
+                StopLeg::Ride { board, alight, depart_s, arrive_s } => {
+                    legs.push(Leg::Ride { from_stop: board, to_stop: alight, depart_s, arrive_s });
+                }
+                StopLeg::Transfer { from, to, walk_s } => {
+                    legs.push(Leg::Walk { from: coord(from), to: coord(to), seconds: walk_s as f64 });
+                }
+            }
+        }
+        legs.push(Leg::Walk {
+            from: coord(e),
+            to: dest,
+            seconds: egress[self.stop_node[e as usize] as usize],
+        });
+        Some(Itinerary { legs, depart_s: departure_s, arrive_s: best_arrive })
+    }
+
     /// Convex-hull polygon ring of all nodes reachable within `max_s`, as
     /// `[lon, lat]` vertices — a door-to-door isochrone.
     pub fn isochrone_ring(
@@ -180,6 +287,38 @@ mod tests {
         // Pure walking O→D would be ~80 + 720 + 720 + 80 ≈ 1600 s; confirm the
         // multimodal answer beats that comfortably.
         assert!(t < 1000.0);
+    }
+
+    #[test]
+    fn itinerary_reconstructs_walk_ride_walk() {
+        let (g, tt) = scene();
+        let idx = SpatialIndex::build(&g);
+        let mm = Multimodal::new(&g, &idx, &tt);
+        let it = mm.itinerary([0.0, 0.0], [0.020, 0.0], 28680.0, 3600.0, 3).unwrap();
+        // walk O→A, ride A→C, walk C→D.
+        assert_eq!(it.legs.len(), 3, "{:?}", it.legs);
+        assert!(matches!(it.legs[0], Leg::Walk { .. }));
+        match it.legs[1] {
+            Leg::Ride { from_stop, to_stop, depart_s, arrive_s } => {
+                assert_eq!(from_stop, 0); // A
+                assert_eq!(to_stop, 2); // C
+                assert_eq!(depart_s, 28800);
+                assert_eq!(arrive_s, 28920);
+            }
+            _ => panic!("middle leg should be a ride: {:?}", it.legs),
+        }
+        assert!(matches!(it.legs[2], Leg::Walk { .. }));
+    }
+
+    #[test]
+    fn itinerary_walks_when_transit_useless() {
+        let (g, tt) = scene();
+        let idx = SpatialIndex::build(&g);
+        let mm = Multimodal::new(&g, &idx, &tt);
+        // O to A is a short walk; transit offers nothing ⇒ single walk leg.
+        let it = mm.itinerary([0.0, 0.0], [0.001, 0.0], 28680.0, 3600.0, 3).unwrap();
+        assert_eq!(it.legs.len(), 1);
+        assert!(matches!(it.legs[0], Leg::Walk { .. }));
     }
 
     #[test]

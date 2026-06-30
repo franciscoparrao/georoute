@@ -111,8 +111,15 @@ georoute multimodal -g foot.grt --gtfs feed/ --date 20260629 \
     --from -70.65,-33.44 --departure 08:00 --max-minutes 45 > iso.geojson
 ```
 
-Full leg-by-leg path reconstruction (which trips, where to transfer) is a
-follow-up; today it reports times and reachable areas.
+With `--to`, the journey is reconstructed leg by leg (walk → ride → transfer →
+walk) with stop names and board/alight times, as JSON:
+
+```json
+{"total_minutes":3.0,"depart":"07:59","arrive":"08:02","legs":[
+  {"mode":"walk","minutes":0.0,"from":[...],"to":[...]},
+  {"mode":"transit","from_stop":"Plaza","to_stop":"Hospital","depart":"08:00","arrive":"08:02"},
+  {"mode":"walk","minutes":0.0,"from":[...],"to":[...]}]}
+```
 
 CSV inputs are `id,lon,lat[,value]` with an optional header; `value` is
 population for demand points and capacity for supply points.
