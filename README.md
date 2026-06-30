@@ -22,7 +22,7 @@ Smelt, Anvil, Cantus, Criterium).
 | Door-to-door multimodal | `multimodal` | walk → transit → walk, combined reachability/isochrone |
 | Isochrones | `isochrone` | reachability polygons per time cutoff |
 | Origin–destination matrix | `matrix` | parallel one-to-all (Rayon) |
-| Spatial accessibility (2SFCA) | `access` | two-step floating catchment area |
+| Spatial accessibility (2SFCA) | `access` | two-step floating catchment area (car/foot or transit) |
 
 ## Install
 
@@ -109,6 +109,15 @@ georoute multimodal -g foot.grt --gtfs feed/ --date 20260629 \
 # Multimodal isochrone (reachable area in ≤45 min) → GeoJSON polygon
 georoute multimodal -g foot.grt --gtfs feed/ --date 20260629 \
     --from -70.65,-33.44 --departure 08:00 --max-minutes 45 > iso.geojson
+```
+
+**Transit accessibility (2SFCA).** `access` measures spatial access by
+public-transport door-to-door time when given a GTFS feed — revealing the
+inequity faced by those who depend on transit, distinct from the car map:
+
+```bash
+georoute access -g foot.grt --demand population.csv --supply hospitals.csv \
+    --minutes 30 --gtfs feed/ --date 20260629 --departure 08:00
 ```
 
 With `--to`, the journey is reconstructed leg by leg (walk → ride → transfer →

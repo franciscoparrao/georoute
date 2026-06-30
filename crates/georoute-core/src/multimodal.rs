@@ -11,6 +11,8 @@
 //! Requires a **foot-profile** graph (walking is symmetric, so egress reuses
 //! the same one-to-all). Access/egress and transit share one time origin.
 
+use rayon::prelude::*;
+
 use crate::algo::{one_to_all, one_to_all_multi};
 use crate::graph::Graph;
 use crate::index::SpatialIndex;
@@ -211,6 +213,63 @@ impl<'a> Multimodal<'a> {
         Some(Itinerary { legs, depart_s: departure_s, arrive_s: best_arrive })
     }
 
+    /// Multimodal two-step floating catchment area (2SFCA) accessibility.
+    ///
+    /// Like [`crate::accessibility::two_sfca`] but catchments are defined by
+    /// **door-to-door public-transport** travel time (walk → transit → walk) at
+    /// `departure_s`, not by car/foot distance. Returns one access score per
+    /// demand point, in input order.
+    ///
+    /// The search runs from each supply (services are usually far fewer than
+    /// demand points), so times are supply→demand; with transit this differs
+    /// from demand→supply (a reverse-time RAPTOR would give the exact other
+    /// direction — a follow-up).
+    pub fn two_sfca(
+        &self,
+        demand: &[([f64; 2], f64)],
+        supply: &[([f64; 2], f64)],
+        departure_s: f64,
+        catchment_s: f64,
+        max_rounds: usize,
+    ) -> Vec<f64> {
+        // Snap demand points to street nodes once.
+        let demand_node: Vec<u32> = demand
+            .iter()
+            .map(|(c, _)| self.idx.snap(*c).map(|s| endpoint_node(self.idx, &s)).unwrap_or(u32::MAX))
+            .collect();
+
+        // Step 1: per-supply ratio + its door-to-door time to each demand point.
+        let per_supply: Vec<(f64, Vec<f64>)> = supply
+            .par_iter()
+            .map(|&(coord, capacity)| {
+                let elapsed = self.reachability(coord, departure_s, catchment_s, max_rounds);
+                let times: Vec<f64> = demand_node
+                    .iter()
+                    .map(|&dn| if dn == u32::MAX { f64::INFINITY } else { elapsed[dn as usize] })
+                    .collect();
+                let pop: f64 = demand
+                    .iter()
+                    .zip(&times)
+                    .filter(|&(_, &t)| t <= catchment_s)
+                    .map(|((_, p), _)| *p)
+                    .sum();
+                let ratio = if pop > 0.0 { capacity / pop } else { 0.0 };
+                (ratio, times)
+            })
+            .collect();
+
+        // Step 2: sum ratios of supplies reaching each demand point.
+        (0..demand.len())
+            .map(|i| {
+                per_supply
+                    .iter()
+                    .filter(|(_, times)| times[i] <= catchment_s)
+                    .map(|(r, _)| r)
+                    .sum()
+            })
+            .collect()
+    }
+
     /// Convex-hull polygon ring of all nodes reachable within `max_s`, as
     /// `[lon, lat]` vertices — a door-to-door isochrone.
     pub fn isochrone_ring(
@@ -319,6 +378,22 @@ mod tests {
         let it = mm.itinerary([0.0, 0.0], [0.001, 0.0], 28680.0, 3600.0, 3).unwrap();
         assert_eq!(it.legs.len(), 1);
         assert!(matches!(it.legs[0], Leg::Walk { .. }));
+    }
+
+    #[test]
+    fn multimodal_2sfca_distributes_capacity() {
+        let (g, tt) = scene();
+        let idx = SpatialIndex::build(&g);
+        let mm = Multimodal::new(&g, &idx, &tt);
+        // One hospital at O (capacity 100); demand near A and near C (50 each).
+        // Both are reachable from O within a generous catchment (C via transit),
+        // so each gets ratio 100 / (50+50) = 1.0.
+        let supply = vec![([0.0, 0.0], 100.0)];
+        let demand = vec![([0.001, 0.0], 50.0), ([0.019, 0.0], 50.0)];
+        let scores = mm.two_sfca(&demand, &supply, 28680.0, 1200.0, 3);
+        assert_eq!(scores.len(), 2);
+        assert!((scores[0] - 1.0).abs() < 1e-9, "{scores:?}");
+        assert!((scores[1] - 1.0).abs() < 1e-9, "{scores:?}");
     }
 
     #[test]

@@ -50,8 +50,11 @@ salud, admisión) y equidad en Chile.
       viaje (`raptor_journey`, `Journey::trace`, `StopLeg`); `Multimodal::itinerary`
       ensambla piernas Walk/Ride/Transfer. CLI `multimodal --to` da JSON de piernas
       con paradas y horarios. Fallback a caminata si el "viaje" no tiene Ride.
-- [ ] (v0.2) 2SFCA multimodal (tiempos en transporte público); concave-hull
-      isócronas; E2SFCA; PyO3 + WASM. Mejorar orden contracción CH.
+- [x] (v0.2) 2SFCA multimodal (`Multimodal::two_sfca`): catchments por tiempo
+      door-to-door en transporte público (reusa reachability por oferta, paralelo
+      con Rayon). CLI `access --gtfs --date --departure`. Búsqueda desde la oferta.
+- [ ] (v0.2) rRAPTOR (dirección demanda→oferta); concave-hull isócronas; E2SFCA
+      (decaimiento gaussiano); PyO3 + WASM. Mejorar orden contracción CH.
 
 ## Arquitectura tentativa
 - `georoute-core`: grafo, algoritmos de caminos, isócronas.

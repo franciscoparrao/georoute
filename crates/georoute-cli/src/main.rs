@@ -168,6 +168,15 @@ enum Command {
         /// Max snap distance to the network in meters.
         #[arg(long, default_value_t = 2000.0)]
         max_snap: f64,
+        /// Multimodal mode: GTFS directory (requires a foot graph + --date).
+        #[arg(long)]
+        gtfs: Option<PathBuf>,
+        /// Service date YYYYMMDD (multimodal mode).
+        #[arg(long)]
+        date: Option<i32>,
+        /// Departure time "HH:MM[:SS]" for transit catchments (multimodal mode).
+        #[arg(long, default_value = "08:00")]
+        departure: String,
     },
 }
 
@@ -188,8 +197,8 @@ fn main() -> Result<()> {
         Command::Matrix { graph, origins, destinations } => {
             cmd_matrix(graph, origins, destinations)
         }
-        Command::Access { graph, demand, supply, minutes, max_snap } => {
-            cmd_access(graph, demand, supply, minutes, max_snap)
+        Command::Access { graph, demand, supply, minutes, max_snap, gtfs, date, departure } => {
+            cmd_access(graph, demand, supply, minutes, max_snap, gtfs, date, &departure)
         }
     }
 }
@@ -505,28 +514,60 @@ fn cmd_matrix(graph: PathBuf, origins: PathBuf, destinations: PathBuf) -> Result
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_access(
     graph: PathBuf,
     demand: PathBuf,
     supply: PathBuf,
     minutes: f64,
     max_snap: f64,
+    gtfs: Option<PathBuf>,
+    date: Option<i32>,
+    departure: &str,
 ) -> Result<()> {
     let g = load_graph(&graph)?;
     let idx = SpatialIndex::build(&g);
-    let (demand, dropped_d) = snap_places_indexed(&idx, read_places(&demand)?, max_snap);
-    let (supply, dropped_s) = snap_places_indexed(&idx, read_places(&supply)?, max_snap);
+    let demand_raw = read_places(&demand)?;
+    let supply_raw = read_places(&supply)?;
+
+    // Multimodal mode: catchments by public-transport door-to-door time.
+    if let Some(gtfs) = gtfs {
+        use georoute_core::multimodal::Multimodal;
+        use georoute_core::transit::Timetable;
+        let date = date.context("multimodal --gtfs requires --date YYYYMMDD")?;
+        if g.profile != "foot" {
+            eprintln!("  warning: graph profile is '{}', expected 'foot'", g.profile);
+        }
+        let dep = parse_clock(departure)? as f64;
+        eprintln!("Loading GTFS {} for {date}...", gtfs.display());
+        let tt = Timetable::from_gtfs(&gtfs, date, 300.0).map_err(|e| anyhow!("GTFS: {e}"))?;
+        eprintln!("  {} stops, {} trips active", tt.num_stops(), tt.num_trips());
+        let mm = Multimodal::new(&g, &idx, &tt);
+        let d: Vec<([f64; 2], f64)> = demand_raw.iter().map(|(_, c, v)| (*c, *v)).collect();
+        let s: Vec<([f64; 2], f64)> = supply_raw.iter().map(|(_, c, v)| (*c, *v)).collect();
+        eprintln!(
+            "2SFCA multimodal: {} demand, {} supply, {:.0} min catchment @ {departure}",
+            d.len(),
+            s.len(),
+            minutes
+        );
+        let scores = mm.two_sfca(&d, &s, dep, minutes * 60.0, 4);
+        println!("id,lon,lat,access");
+        for ((id, c, _), access) in demand_raw.iter().zip(&scores) {
+            println!("{},{:.6},{:.6},{:.6e}", id, c[0], c[1], access);
+        }
+        return Ok(());
+    }
+
+    // Street-network mode (car/foot distance catchments).
+    let (demand, dropped_d) = snap_places_indexed(&idx, demand_raw, max_snap);
+    let (supply, dropped_s) = snap_places_indexed(&idx, supply_raw, max_snap);
     warn_dropped("demand", &dropped_d);
     warn_dropped("supply", &dropped_s);
     if demand.is_empty() || supply.is_empty() {
         bail!("need at least one demand and one supply point after snapping");
     }
-    eprintln!(
-        "2SFCA: {} demand, {} supply, {:.0} min catchment",
-        demand.len(),
-        supply.len(),
-        minutes
-    );
+    eprintln!("2SFCA: {} demand, {} supply, {:.0} min catchment", demand.len(), supply.len(), minutes);
     let scores = two_sfca(&g, &demand, &supply, minutes * 60.0);
     println!("id,lon,lat,access");
     for s in &scores {

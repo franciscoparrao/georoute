@@ -330,6 +330,7 @@ curl <span class="g">"localhost:8080/isochrone?from=-70.65,-33.44&amp;minutes=10
       <span class="pill ok">✓ Transporte público (GTFS/RAPTOR)</span>
       <span class="pill ok">✓ Multimodal puerta a puerta</span>
       <span class="pill ok">✓ Itinerario pierna por pierna</span>
+      <span class="pill ok">✓ 2SFCA multimodal (transporte público)</span>
       <span class="pill ok">✓ Paridad OSRM validada</span>
     </p>
   </div>
@@ -343,10 +344,10 @@ curl <span class="g">"localhost:8080/isochrone?from=-70.65,-33.44&amp;minutes=10
 
     <div class="future">
       <div class="fcard"><div class="tag">Método</div>
-        <h4>Accesibilidad multimodal a escala</h4>
-        <p>Con itinerario puerta a puerta resuelto, el paso natural es calcular
-        2SFCA usando tiempos en transporte público (no solo auto), revelando la
-        inequidad real de quien depende de la micro.</p></div>
+        <h4>Dirección demanda→oferta (rRAPTOR)</h4>
+        <p>El 2SFCA multimodal ya mide acceso con tiempos de transporte público
+        (búsqueda desde la oferta); un RAPTOR de tiempo inverso daría la dirección
+        exacta persona→hospital, asimétrica en el tiempo con el transporte.</p></div>
       <div class="fcard"><div class="tag">Modelo</div>
         <h4>Isócronas de borde cóncavo</h4>
         <p>Reemplazar el convex hull por alpha-shapes para polígonos ajustados a
