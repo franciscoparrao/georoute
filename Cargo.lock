@@ -375,9 +375,11 @@ dependencies = [
  "axum",
  "clap",
  "georoute-core",
+ "http-body-util",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tower-http",
 ]
 

@@ -108,14 +108,7 @@ async fn main() -> anyhow::Result<()> {
         pool: Mutex::new(Vec::new()),
     });
 
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/route", get(route))
-        .route("/isochrone", get(isochrone))
-        .route("/matrix", post(matrix))
-        .route("/access", post(access))
-        .layer(CorsLayer::permissive()) // a browser map (Leaflet/MapLibre) is *the* use case
-        .with_state(state);
+    let app = build_app(state);
 
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     println!(
@@ -126,6 +119,20 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+/// Wire every route onto `state`. Split out from `main` so handler tests can
+/// build the same router over an in-memory graph, with `tower::ServiceExt::
+/// oneshot`, instead of only being exercisable by starting a real listener.
+fn build_app(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/route", get(route))
+        .route("/isochrone", get(isochrone))
+        .route("/matrix", post(matrix))
+        .route("/access", post(access))
+        .layer(CorsLayer::permissive()) // a browser map (Leaflet/MapLibre) is *the* use case
+        .with_state(state)
 }
 
 /// Resolves on Ctrl-C or, on Unix, `SIGTERM` — letting in-flight requests
@@ -480,4 +487,200 @@ fn valued(pts: &[[f64; 3]]) -> Vec<(String, [f64; 2], f64)> {
         .enumerate()
         .map(|(i, &c)| (i.to_string(), [c[0], c[1]], c[2]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use georoute_core::graph::{Graph, RawEdge};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// A tiny bidirectional square graph (mirrors `graph::tests::square_graph`)
+    /// wrapped in a real `AppState`, so handlers run over an actual `Graph`/
+    /// `SpatialIndex` instead of needing a `.grt` file on disk.
+    fn test_state() -> Arc<AppState> {
+        let coords = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let osm_ids = vec![10, 11, 12, 13];
+        let mk = |from, to, t| RawEdge::new(from, to, t, t * 10.0, 0);
+        let edges = vec![
+            mk(0, 1, 1.0),
+            mk(1, 0, 1.0),
+            mk(1, 2, 1.0),
+            mk(2, 1, 1.0),
+            mk(2, 3, 1.0),
+            mk(3, 2, 1.0),
+            mk(3, 0, 2.0),
+            mk(0, 3, 2.0),
+        ];
+        let g = Graph::from_edges(coords, osm_ids, edges, "test".into());
+        let idx = SpatialIndex::build(&g);
+        Arc::new(AppState {
+            g,
+            idx,
+            ch: None,
+            ch_label: "none",
+            scratch_n: 0,
+            pool: Mutex::new(Vec::new()),
+        })
+    }
+
+    async fn json_body(resp: Response) -> serde_json::Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+    fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_reports_graph_size() {
+        let app = build_app(test_state());
+        let resp = app.oneshot(get("/health")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = json_body(resp).await;
+        assert_eq!(json["nodes"], 4);
+        assert_eq!(json["edges"], 8);
+        assert_eq!(json["ch"], "none");
+    }
+
+    #[tokio::test]
+    async fn cors_layer_allows_any_origin() {
+        // The stated use case is a browser map on another origin — without
+        // the CORS layer this header would be absent and the browser would
+        // refuse the response.
+        let app = build_app(test_state());
+        let req = Request::builder()
+            .uri("/health")
+            .header("origin", "http://example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.headers().get("access-control-allow-origin").unwrap(),
+            "*"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_returns_a_geojson_feature() {
+        let app = build_app(test_state());
+        let resp = app
+            .oneshot(get("/route?from=0.0,1.0&to=1.0,0.0"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains(r#""type":"Feature""#), "{text}");
+        assert!(text.contains(r#""type":"LineString""#), "{text}");
+    }
+
+    #[tokio::test]
+    async fn route_rejects_an_out_of_range_coordinate() {
+        let app = build_app(test_state());
+        let resp = app
+            .oneshot(get("/route?from=999,999&to=1,0"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn isochrone_returns_a_feature_collection() {
+        let app = build_app(test_state());
+        let resp = app
+            .oneshot(get("/isochrone?from=0.0,1.0&minutes=1,2"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains(r#""type":"FeatureCollection""#), "{text}");
+    }
+
+    #[tokio::test]
+    async fn matrix_reports_minutes_between_all_pairs() {
+        let app = build_app(test_state());
+        let body = json!({"origins": [[0.0, 1.0]], "destinations": [[1.0, 0.0], [0.0, 0.0]]});
+        let resp = app.oneshot(post_json("/matrix", body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = json_body(resp).await;
+        assert_eq!(json["minutes"][0].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn matrix_caps_oversized_requests() {
+        let app = build_app(test_state());
+        let origins: Vec<[f64; 2]> = (0..MAX_SEARCH_SOURCES + 1).map(|_| [0.0, 1.0]).collect();
+        let body = json!({"origins": origins, "destinations": [[1.0, 0.0]]});
+        let resp = app.oneshot(post_json("/matrix", body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn access_accepts_a_decay_parameter() {
+        let app = build_app(test_state());
+        let body = json!({
+            "demand": [[0.0, 1.0, 500.0]],
+            "supply": [[1.0, 0.0, 100.0]],
+            "minutes": 30.0,
+            "decay": "gaussian",
+        });
+        let resp = app.oneshot(post_json("/access", body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = json_body(resp).await;
+        assert_eq!(json.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn access_rejects_an_unknown_decay() {
+        let app = build_app(test_state());
+        let body = json!({
+            "demand": [[0.0, 1.0, 500.0]],
+            "supply": [[1.0, 0.0, 100.0]],
+            "minutes": 30.0,
+            "decay": "bogus",
+        });
+        let resp = app.oneshot(post_json("/access", body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn parse_coord_parses_and_validates_range() {
+        assert_eq!(parse_coord("1.5,-2.5").unwrap(), [1.5, -2.5]);
+        assert!(parse_coord("200,10").is_err(), "longitude out of range");
+        assert!(parse_coord("10,200").is_err(), "latitude out of range");
+        assert!(parse_coord("not,a,coord").is_err());
+        assert!(parse_coord("NaN,10").is_err());
+    }
+
+    #[test]
+    fn parse_metric_defaults_to_time_and_rejects_unknown() {
+        assert_eq!(parse_metric(None).unwrap(), Metric::Time);
+        assert_eq!(parse_metric(Some("time")).unwrap(), Metric::Time);
+        assert_eq!(parse_metric(Some("distance")).unwrap(), Metric::Distance);
+        assert!(parse_metric(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn parse_decay_defaults_to_step_and_rejects_unknown() {
+        assert_eq!(parse_decay(None).unwrap(), Decay::Step);
+        assert_eq!(parse_decay(Some("step")).unwrap(), Decay::Step);
+        assert_eq!(parse_decay(Some("gaussian")).unwrap(), Decay::Gaussian);
+        assert_eq!(parse_decay(Some("linear")).unwrap(), Decay::Linear);
+        assert!(parse_decay(Some("bogus")).is_err());
+    }
 }

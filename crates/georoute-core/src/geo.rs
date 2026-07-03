@@ -109,14 +109,11 @@ pub fn concave_hull_grid(points: &[[f64; 2]], cell_deg: f64) -> Vec<Vec<[f64; 2]
     let mut rings = Vec::new();
     let corners: Vec<(i64, i64)> = adj.keys().copied().collect();
     for &start in &corners {
-        loop {
-            // Find an unused edge leaving `start`.
-            let Some(&next) = adj[&start]
-                .iter()
-                .find(|&&n| !used.contains(&key(start, n)))
-            else {
-                break;
-            };
+        // Each iteration finds an unused edge leaving `start` and walks a ring.
+        while let Some(&next) = adj[&start]
+            .iter()
+            .find(|&&n| !used.contains(&key(start, n)))
+        {
             // Walk the ring.
             let mut ring = vec![start];
             used.insert(key(start, next));
