@@ -22,8 +22,9 @@ use axum::{Json, Router};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tower_http::cors::CorsLayer;
 
-use georoute_core::accessibility::{od_matrix, snap_places_indexed, two_sfca};
+use georoute_core::accessibility::{Decay, od_matrix, snap_places_indexed, two_sfca_decay};
 use georoute_core::algo::{Metric, route_snapped, seeds_for, targets_for};
 use georoute_core::ch::{ChScratch, StoredCh};
 use georoute_core::index::SpatialIndex;
@@ -113,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/isochrone", get(isochrone))
         .route("/matrix", post(matrix))
         .route("/access", post(access))
+        .layer(CorsLayer::permissive()) // a browser map (Leaflet/MapLibre) is *the* use case
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
@@ -120,8 +122,37 @@ async fn main() -> anyhow::Result<()> {
         "georoute-server listening on http://{} (CH: {ch_label})",
         args.bind
     );
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     Ok(())
+}
+
+/// Resolves on Ctrl-C or, on Unix, `SIGTERM` — letting in-flight requests
+/// finish instead of the process (and any client connection) being cut off
+/// mid-response when the container/systemd/orchestrator asks it to stop.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+    eprintln!("shutdown signal received, draining in-flight requests...");
 }
 
 // --- handlers --------------------------------------------------------------
@@ -309,6 +340,9 @@ struct AccessReq {
     minutes: f64,
     #[serde(default = "default_snap")]
     max_snap: f64,
+    /// Distance decay: `step` (default, binary catchment), `gaussian`
+    /// (E2SFCA) or `linear`. Mirrors the CLI's `access --decay`.
+    decay: Option<String>,
 }
 fn default_snap() -> f64 {
     2000.0
@@ -334,6 +368,7 @@ async fn access(
         )));
     }
 
+    let decay = parse_decay(req.decay.as_deref())?;
     let st2 = st.clone();
     let scores = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
         let (demand, _) = snap_places_indexed(&st2.idx, valued(&req.demand), req.max_snap);
@@ -343,7 +378,13 @@ async fn access(
                 "need at least one demand and one supply point after snapping",
             ));
         }
-        Ok(two_sfca(&st2.g, &demand, &supply, req.minutes * 60.0))
+        Ok(two_sfca_decay(
+            &st2.g,
+            &demand,
+            &supply,
+            req.minutes * 60.0,
+            decay,
+        ))
     })
     .await
     .map_err(task_panicked)??;
@@ -414,6 +455,17 @@ fn parse_metric(m: Option<&str>) -> Result<Metric, ApiError> {
         None | Some("time") | Some("fastest") => Ok(Metric::Time),
         Some("distance") | Some("shortest") => Ok(Metric::Distance),
         Some(other) => Err(bad(format!("unknown metric '{other}'"))),
+    }
+}
+
+fn parse_decay(d: Option<&str>) -> Result<Decay, ApiError> {
+    match d {
+        None | Some("step") | Some("binary") => Ok(Decay::Step),
+        Some("gaussian") | Some("e2sfca") => Ok(Decay::Gaussian),
+        Some("linear") => Ok(Decay::Linear),
+        Some(other) => Err(bad(format!(
+            "unknown decay '{other}' (use step, gaussian or linear)"
+        ))),
     }
 }
 
