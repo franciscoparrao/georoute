@@ -37,9 +37,10 @@ pub fn parse_feed(bytes: &[u8]) -> Vec<TripUpdate> {
         // FeedMessage.entity = 2 (repeated FeedEntity).
         if field == 2
             && let Val::Bytes(b) = val
-                && let Some(tu) = parse_entity(b) {
-                    out.push(tu);
-                }
+            && let Some(tu) = parse_entity(b)
+        {
+            out.push(tu);
+        }
     }
     out
 }
@@ -48,9 +49,10 @@ fn parse_entity(b: &[u8]) -> Option<TripUpdate> {
     // FeedEntity.trip_update = 3.
     for (field, val) in Fields::new(b) {
         if field == 3
-            && let Val::Bytes(tu) = val {
-                return Some(parse_trip_update(tu));
-            }
+            && let Val::Bytes(tu) = val
+        {
+            return Some(parse_trip_update(tu));
+        }
     }
     None
 }

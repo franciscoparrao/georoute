@@ -96,7 +96,12 @@ fn same_segment(idx: &SpatialIndex, origin: &Snap, dest: &Snap) -> Option<Path> 
     } else {
         return None; // one-way the wrong direction: fall back to search
     };
-    Some(Path { time_s: time, length_m: len, nodes: vec![], geom: vec![origin.point, dest.point] })
+    Some(Path {
+        time_s: time,
+        length_m: len,
+        nodes: vec![],
+        geom: vec![origin.point, dest.point],
+    })
 }
 
 /// Endpoints to seed a search from, with partial cost in to each — the
@@ -153,10 +158,16 @@ pub fn finish(
     targets: &[Endpoint],
     out: SearchOut,
 ) -> Path {
-    let (seed_t, seed_l) =
-        seeds.iter().find(|e| e.0 == out.seed_node).map(|e| (e.1, e.2)).unwrap_or((0.0, 0.0));
-    let (tgt_t, tgt_l) =
-        targets.iter().find(|e| e.0 == out.target_node).map(|e| (e.1, e.2)).unwrap_or((0.0, 0.0));
+    let (seed_t, seed_l) = seeds
+        .iter()
+        .find(|e| e.0 == out.seed_node)
+        .map(|e| (e.1, e.2))
+        .unwrap_or((0.0, 0.0));
+    let (tgt_t, tgt_l) = targets
+        .iter()
+        .find(|e| e.0 == out.target_node)
+        .map(|e| (e.1, e.2))
+        .unwrap_or((0.0, 0.0));
 
     let mut time = seed_t + tgt_t;
     let mut length = seed_l + tgt_l;
@@ -171,7 +182,12 @@ pub fn finish(
     geom.extend(g.path_geometry(&out.nodes));
     geom.push(dest.point);
 
-    Path { time_s: time, length_m: length, nodes: out.nodes, geom }
+    Path {
+        time_s: time,
+        length_m: length,
+        nodes: out.nodes,
+        geom,
+    }
 }
 
 // --- heap state ------------------------------------------------------------
@@ -185,7 +201,10 @@ struct St {
 impl Eq for St {}
 impl Ord for St {
     fn cmp(&self, o: &Self) -> Ordering {
-        o.key.partial_cmp(&self.key).unwrap_or(Ordering::Equal).then_with(|| self.id.cmp(&o.id))
+        o.key
+            .partial_cmp(&self.key)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| self.id.cmp(&o.id))
     }
 }
 impl PartialOrd for St {
@@ -196,7 +215,12 @@ impl PartialOrd for St {
 
 /// Admissible heuristic for a metric: straight-line distance, divided by the
 /// max speed for the time metric so the estimate stays a lower bound.
-fn heuristic(g: &Graph, goal: [f64; 2], use_heuristic: bool, metric: Metric) -> impl Fn(u32) -> f64 + '_ {
+fn heuristic(
+    g: &Graph,
+    goal: [f64; 2],
+    use_heuristic: bool,
+    metric: Metric,
+) -> impl Fn(u32) -> f64 + '_ {
     let scale = match (use_heuristic, metric) {
         (false, _) => 0.0,
         (true, Metric::Distance) => 1.0,
@@ -234,7 +258,11 @@ fn node_search(
         if c < dist[e.0 as usize] {
             dist[e.0 as usize] = c;
             prev[e.0 as usize] = u32::MAX; // seed marker
-            heap.push(St { key: c + h(e.0), cost: c, id: e.0 });
+            heap.push(St {
+                key: c + h(e.0),
+                cost: c,
+                id: e.0,
+            });
         }
     }
 
@@ -258,7 +286,11 @@ fn node_search(
             if nc < dist[edge.to as usize] {
                 dist[edge.to as usize] = nc;
                 prev[edge.to as usize] = node;
-                heap.push(St { key: nc + h(edge.to), cost: nc, id: edge.to });
+                heap.push(St {
+                    key: nc + h(edge.to),
+                    cost: nc,
+                    id: edge.to,
+                });
             }
         }
     }
@@ -273,7 +305,11 @@ fn node_search(
         nodes.push(cur);
     }
     nodes.reverse();
-    Some(SearchOut { seed_node: nodes[0], target_node: best_node, nodes })
+    Some(SearchOut {
+        seed_node: nodes[0],
+        target_node: best_node,
+        nodes,
+    })
 }
 
 // --- turn-aware (edge-based) multi-source / multi-target -------------------
@@ -305,17 +341,22 @@ fn turn_search(
     for e in seeds {
         let base = seed_cost(e);
         if let Some(&off) = tgt.get(&e.0)
-            && base + off < best {
-                best = base + off;
-                best_seed = e.0;
-            }
+            && base + off < best
+        {
+            best = base + off;
+            best_seed = e.0;
+        }
         for f in g.out_edges(e.0) {
             let nc = base + edge_w(f);
             if nc < dist[f] {
                 dist[f] = nc;
                 pred[f] = u32::MAX;
                 seed_node_of.insert(f as u32, e.0);
-                heap.push(St { key: nc + h(g.edge_target(f)), cost: nc, id: f as u32 });
+                heap.push(St {
+                    key: nc + h(g.edge_target(f)),
+                    cost: nc,
+                    id: f as u32,
+                });
             }
         }
     }
@@ -345,13 +386,21 @@ fn turn_search(
             if nc < dist[f] {
                 dist[f] = nc;
                 pred[f] = edge as u32;
-                heap.push(St { key: nc + h(g.edge_target(f)), cost: nc, id: f as u32 });
+                heap.push(St {
+                    key: nc + h(g.edge_target(f)),
+                    cost: nc,
+                    id: f as u32,
+                });
             }
         }
     }
     // The destination was a seed node itself — a one-node route.
     if best_seed != u32::MAX && best_edge == u32::MAX {
-        return Some(SearchOut { nodes: vec![best_seed], seed_node: best_seed, target_node: best_seed });
+        return Some(SearchOut {
+            nodes: vec![best_seed],
+            seed_node: best_seed,
+            target_node: best_seed,
+        });
     }
     if best_edge == u32::MAX {
         return None;
@@ -371,7 +420,11 @@ fn turn_search(
         nodes.push(g.edge_target(e));
     }
     let target_node = *nodes.last().unwrap();
-    Some(SearchOut { seed_node, target_node, nodes })
+    Some(SearchOut {
+        seed_node,
+        target_node,
+        nodes,
+    })
 }
 
 #[cfg(test)]
@@ -422,8 +475,14 @@ mod tests {
         //   via B: t=5+5, len=10+10    (slow, short)
         // Nodes: 0=anchor 1=J 2=A 3=B 4=E 5=X
         use crate::graph::{Graph, RawEdge};
-        let coords =
-            vec![[-1.0, 0.0], [0.0, 0.0], [1.0, 1.0], [1.0, -1.0], [2.0, 0.0], [3.0, 0.0]];
+        let coords = vec![
+            [-1.0, 0.0],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [1.0, -1.0],
+            [2.0, 0.0],
+            [3.0, 0.0],
+        ];
         let osm_ids = vec![0, 1, 2, 3, 4, 5];
         let mut edges = Vec::new();
         let mut bi = |a, b, t: f32, l: f32, way| {
@@ -443,7 +502,12 @@ mod tests {
         let fast = route_snapped(&g, &idx, &o, &d, false, false, Metric::Time).unwrap();
         let short = route_snapped(&g, &idx, &o, &d, false, false, Metric::Distance).unwrap();
         // Fast route is quicker but longer; short route is slower but shorter.
-        assert!(fast.time_s < short.time_s, "fast {} short {}", fast.time_s, short.time_s);
+        assert!(
+            fast.time_s < short.time_s,
+            "fast {} short {}",
+            fast.time_s,
+            short.time_s
+        );
         assert!(short.length_m < fast.length_m);
         assert!(fast.length_m > 150.0); // through A (≈200 + stubs)
         assert!(short.length_m < 60.0); // through B (≈20 + stubs)

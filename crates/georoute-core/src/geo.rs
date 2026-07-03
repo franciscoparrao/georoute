@@ -15,8 +15,7 @@ pub fn haversine(a: [f64; 2], b: [f64; 2]) -> f64 {
     let (lon2, lat2) = (b[0].to_radians(), b[1].to_radians());
     let dlat = lat2 - lat1;
     let dlon = lon2 - lon1;
-    let h = (dlat * 0.5).sin().powi(2)
-        + lat1.cos() * lat2.cos() * (dlon * 0.5).sin().powi(2);
+    let h = (dlat * 0.5).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon * 0.5).sin().powi(2);
     2.0 * EARTH_RADIUS_M * h.sqrt().asin()
 }
 
@@ -51,8 +50,7 @@ pub fn convex_hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
     // Upper hull.
     let lower_len = hull.len() + 1;
     for &p in pts.iter().rev() {
-        while hull.len() >= lower_len
-            && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
+        while hull.len() >= lower_len && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
         {
             hull.pop();
         }
@@ -113,8 +111,9 @@ pub fn concave_hull_grid(points: &[[f64; 2]], cell_deg: f64) -> Vec<Vec<[f64; 2]
     for &start in &corners {
         loop {
             // Find an unused edge leaving `start`.
-            let Some(&next) =
-                adj[&start].iter().find(|&&n| !used.contains(&key(start, n)))
+            let Some(&next) = adj[&start]
+                .iter()
+                .find(|&&n| !used.contains(&key(start, n)))
             else {
                 break;
             };
@@ -129,7 +128,12 @@ pub fn concave_hull_grid(points: &[[f64; 2]], cell_deg: f64) -> Vec<Vec<[f64; 2]
                     .iter()
                     .copied()
                     .find(|&n| n != prev && !used.contains(&key(cur, n)))
-                    .or_else(|| adj[&cur].iter().copied().find(|&n| !used.contains(&key(cur, n))));
+                    .or_else(|| {
+                        adj[&cur]
+                            .iter()
+                            .copied()
+                            .find(|&n| !used.contains(&key(cur, n)))
+                    });
                 match nxt {
                     Some(n) => {
                         used.insert(key(cur, n));
@@ -141,7 +145,11 @@ pub fn concave_hull_grid(points: &[[f64; 2]], cell_deg: f64) -> Vec<Vec<[f64; 2]
             }
             if ring.len() >= 3 {
                 ring.push(start); // close
-                rings.push(ring.iter().map(|&(cx, cy)| [cx as f64 * cell, cy as f64 * cell]).collect());
+                rings.push(
+                    ring.iter()
+                        .map(|&(cx, cy)| [cx as f64 * cell, cy as f64 * cell])
+                        .collect(),
+                );
             }
         }
     }
@@ -189,13 +197,16 @@ pub fn rings_to_polygons(rings: &[Vec<[f64; 2]>]) -> Vec<Vec<Vec<[f64; 2]>>> {
     let containers: Vec<Vec<usize>> = (0..n)
         .map(|i| {
             let probe = rings[i][0];
-            (0..n).filter(|&j| j != i && point_in_ring(probe, &rings[j])).collect()
+            (0..n)
+                .filter(|&j| j != i && point_in_ring(probe, &rings[j]))
+                .collect()
         })
         .collect();
     let area = |i: usize| signed_area(&rings[i]).abs();
 
     let mut polygons: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
-    let mut exterior_index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut exterior_index: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
     for i in 0..n {
         if containers[i].len().is_multiple_of(2) {
             let mut ring = rings[i].clone();
@@ -256,7 +267,10 @@ mod tests {
         let rings = concave_hull_grid(&pts, 1.0);
         assert!(!rings.is_empty());
         let concave: f64 = rings.iter().map(|r| area(r)).sum();
-        assert!(concave < convex, "concave {concave} should be < convex {convex}");
+        assert!(
+            concave < convex,
+            "concave {concave} should be < convex {convex}"
+        );
     }
 
     #[test]
@@ -281,7 +295,10 @@ mod tests {
         let polys = rings_to_polygons(&[square(0.0, 0.0, 10.0, 10.0, false)]);
         assert_eq!(polys.len(), 1);
         assert_eq!(polys[0].len(), 1, "no containers ⇒ no holes");
-        assert!(signed_area(&polys[0][0]) > 0.0, "exterior must be wound CCW");
+        assert!(
+            signed_area(&polys[0][0]) > 0.0,
+            "exterior must be wound CCW"
+        );
     }
 
     #[test]
@@ -308,11 +325,17 @@ mod tests {
         let island = square(4.0, 4.0, 6.0, 6.0, false);
         let polys = rings_to_polygons(&[outer, hole, island]);
         assert_eq!(polys.len(), 2);
-        let with_hole = polys.iter().find(|p| p.len() == 2).expect("outer+hole polygon");
+        let with_hole = polys
+            .iter()
+            .find(|p| p.len() == 2)
+            .expect("outer+hole polygon");
         let standalone = polys.iter().find(|p| p.len() == 1).expect("island polygon");
         assert!(signed_area(&with_hole[0]) > 0.0);
         assert!(signed_area(&with_hole[1]) < 0.0);
-        assert!(signed_area(&standalone[0]) > 0.0, "the island is itself an exterior, wound CCW");
+        assert!(
+            signed_area(&standalone[0]) > 0.0,
+            "the island is itself an exterior, wound CCW"
+        );
     }
 
     #[test]

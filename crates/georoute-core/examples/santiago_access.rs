@@ -12,7 +12,9 @@ use georoute_core::isochrone::isochrones;
 use georoute_core::{Profile, osm, path_to_geojson};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args().nth(1).expect("usage: santiago_access <area.osm.pbf>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: santiago_access <area.osm.pbf>");
 
     let g = osm::graph_from_pbf(&path, &Profile::car())?;
     println!("Graph: {} nodes, {} edges", g.num_nodes(), g.num_edges());
@@ -28,13 +30,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (ca, cb) = (g.coord(a), g.coord(b));
 
     if let Some(p) = astar_path(&g, a, b) {
-        println!("\nRoute {ca:?} -> {cb:?}: {:.1} min, {:.0} m", p.time_s / 60.0, p.length_m);
-        println!("GeoJSON: {}", &path_to_geojson(&g, &p)[..80.min(path_to_geojson(&g, &p).len())]);
+        println!(
+            "\nRoute {ca:?} -> {cb:?}: {:.1} min, {:.0} m",
+            p.time_s / 60.0,
+            p.length_m
+        );
+        println!(
+            "GeoJSON: {}",
+            &path_to_geojson(&g, &p)[..80.min(path_to_geojson(&g, &p).len())]
+        );
     }
 
     println!("\nIsochrones from {ca:?}:");
     for iso in isochrones(&g, a, &[5.0 * 60.0, 10.0 * 60.0, 15.0 * 60.0]) {
-        println!("  {:>4.0} min  ->  {} nodes reached", iso.cutoff_s / 60.0, iso.reached_nodes);
+        println!(
+            "  {:>4.0} min  ->  {} nodes reached",
+            iso.cutoff_s / 60.0,
+            iso.reached_nodes
+        );
     }
 
     // 2SFCA with `b` as the sole "hospital" (capacity 100) and `a` as demand.

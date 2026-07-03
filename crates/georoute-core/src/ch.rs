@@ -122,7 +122,14 @@ impl Ch {
         // Initial priorities (edge difference) in a lazy min-heap.
         let mut heap: BinaryHeap<Reverse<(i64, u32)>> = BinaryHeap::new();
         for v in 0..n as u32 {
-            let p = priority(v, &out, &inc, &contracted, contracted_neighbors[v as usize], &mut scratch);
+            let p = priority(
+                v,
+                &out,
+                &inc,
+                &contracted,
+                contracted_neighbors[v as usize],
+                &mut scratch,
+            );
             heap.push(Reverse((p, v)));
         }
 
@@ -134,12 +141,20 @@ impl Ch {
             }
             // Lazy update: recompute, and if it got worse than the next best,
             // defer this node instead of contracting it now.
-            let np = priority(v, &out, &inc, &contracted, contracted_neighbors[v as usize], &mut scratch);
+            let np = priority(
+                v,
+                &out,
+                &inc,
+                &contracted,
+                contracted_neighbors[v as usize],
+                &mut scratch,
+            );
             if let Some(&Reverse((top, _))) = heap.peek()
-                && np > top {
-                    heap.push(Reverse((np, v)));
-                    continue;
-                }
+                && np > top
+            {
+                heap.push(Reverse((np, v)));
+                continue;
+            }
             let _ = p;
 
             // Contract v: materialize the necessary shortcuts.
@@ -150,7 +165,14 @@ impl Ch {
             for &(nb, _, _) in out[v as usize].iter().chain(inc[v as usize].iter()) {
                 if !contracted[nb as usize] {
                     contracted_neighbors[nb as usize] += 1;
-                    let pp = priority(nb, &out, &inc, &contracted, contracted_neighbors[nb as usize], &mut scratch);
+                    let pp = priority(
+                        nb,
+                        &out,
+                        &inc,
+                        &contracted,
+                        contracted_neighbors[nb as usize],
+                        &mut scratch,
+                    );
                     heap.push(Reverse((pp, nb)));
                 }
             }
@@ -158,7 +180,13 @@ impl Ch {
 
         // Build the forward/backward up-graphs from the final edge set.
         let (fwd, bwd) = build_up_graphs(n, &edges, &level);
-        Ch { fwd, bwd, edges, shortcuts, metric }
+        Ch {
+            fwd,
+            bwd,
+            edges,
+            shortcuts,
+            metric,
+        }
     }
 
     /// Shortest weight and node path from `src` to `dst`, or `None` if
@@ -186,7 +214,12 @@ impl Ch {
     ) -> Option<(f64, Vec<u32>)> {
         scratch.qid += 1;
         let qid = scratch.qid;
-        let (df, db, sf, sb) = (&mut scratch.df, &mut scratch.db, &mut scratch.sf, &mut scratch.sb);
+        let (df, db, sf, sb) = (
+            &mut scratch.df,
+            &mut scratch.db,
+            &mut scratch.sf,
+            &mut scratch.sb,
+        );
         let (pf, pb) = (&mut scratch.pf, &mut scratch.pb);
 
         let mut fq: BinaryHeap<Reverse<(OrdF, u32)>> = BinaryHeap::new();
@@ -214,8 +247,14 @@ impl Ch {
         while !fq.is_empty() || !bq.is_empty() {
             // Advance whichever frontier is cheaper; stop a side once it can no
             // longer improve `best`.
-            let f_top = fq.peek().map(|Reverse((OrdF(d), _))| *d).unwrap_or(f64::INFINITY);
-            let b_top = bq.peek().map(|Reverse((OrdF(d), _))| *d).unwrap_or(f64::INFINITY);
+            let f_top = fq
+                .peek()
+                .map(|Reverse((OrdF(d), _))| *d)
+                .unwrap_or(f64::INFINITY);
+            let b_top = bq
+                .peek()
+                .map(|Reverse((OrdF(d), _))| *d)
+                .unwrap_or(f64::INFINITY);
             if f_top >= best && b_top >= best {
                 break;
             }
@@ -345,10 +384,11 @@ fn add_edge(
 
 fn relax_adj(adj: &mut [(u32, f64, u32)], other: u32, weight: f64, mid: u32) {
     if let Some(slot) = adj.iter_mut().find(|e| e.0 == other)
-        && weight < slot.1 {
-            slot.1 = weight;
-            slot.2 = mid;
-        }
+        && weight < slot.1
+    {
+        slot.1 = weight;
+        slot.2 = mid;
+    }
 }
 
 /// Local witness Dijkstra over the non-contracted graph, from `source`, never
@@ -361,7 +401,11 @@ struct WitnessScratch {
 }
 impl WitnessScratch {
     fn new(n: usize) -> WitnessScratch {
-        WitnessScratch { dist: vec![f64::INFINITY; n], stamp: vec![0; n], qid: 0 }
+        WitnessScratch {
+            dist: vec![f64::INFINITY; n],
+            stamp: vec![0; n],
+            qid: 0,
+        }
     }
     #[inline]
     fn get(&self, x: u32) -> f64 {
@@ -422,10 +466,16 @@ fn priority(
     sc: &mut WitnessScratch,
 ) -> i64 {
     let mut shortcuts = 0i64;
-    let in_nb: Vec<(u32, f64)> =
-        inc[v as usize].iter().filter(|e| !contracted[e.0 as usize]).map(|e| (e.0, e.1)).collect();
-    let out_nb: Vec<(u32, f64)> =
-        out[v as usize].iter().filter(|e| !contracted[e.0 as usize]).map(|e| (e.0, e.1)).collect();
+    let in_nb: Vec<(u32, f64)> = inc[v as usize]
+        .iter()
+        .filter(|e| !contracted[e.0 as usize])
+        .map(|e| (e.0, e.1))
+        .collect();
+    let out_nb: Vec<(u32, f64)> = out[v as usize]
+        .iter()
+        .filter(|e| !contracted[e.0 as usize])
+        .map(|e| (e.0, e.1))
+        .collect();
     for &(u, wu) in &in_nb {
         let max_needed = out_nb
             .iter()
@@ -458,10 +508,16 @@ fn contract(
     contracted: &[bool],
     sc: &mut WitnessScratch,
 ) -> usize {
-    let in_nb: Vec<(u32, f64)> =
-        inc[v as usize].iter().filter(|e| !contracted[e.0 as usize]).map(|e| (e.0, e.1)).collect();
-    let out_nb: Vec<(u32, f64)> =
-        out[v as usize].iter().filter(|e| !contracted[e.0 as usize]).map(|e| (e.0, e.1)).collect();
+    let in_nb: Vec<(u32, f64)> = inc[v as usize]
+        .iter()
+        .filter(|e| !contracted[e.0 as usize])
+        .map(|e| (e.0, e.1))
+        .collect();
+    let out_nb: Vec<(u32, f64)> = out[v as usize]
+        .iter()
+        .filter(|e| !contracted[e.0 as usize])
+        .map(|e| (e.0, e.1))
+        .collect();
     let mut added = 0;
     for &(u, wu) in &in_nb {
         let max_needed = out_nb
@@ -488,11 +544,7 @@ fn contract(
 }
 
 /// Partition the final edge set into forward/backward up-graphs by level.
-fn build_up_graphs(
-    n: usize,
-    edges: &HashMap<(u32, u32), (f64, u32)>,
-    level: &[u32],
-) -> (Csr, Csr) {
+fn build_up_graphs(n: usize, edges: &HashMap<(u32, u32), (f64, u32)>, level: &[u32]) -> (Csr, Csr) {
     let mut f_cnt = vec![0u32; n + 1];
     let mut b_cnt = vec![0u32; n + 1];
     for &(u, w) in edges.keys() {
@@ -507,8 +559,18 @@ fn build_up_graphs(
         b_cnt[i + 1] += b_cnt[i];
     }
     let (fm, bm) = (f_cnt[n] as usize, b_cnt[n] as usize);
-    let mut fwd = Csr { off: f_cnt.clone(), to: vec![0; fm], w: vec![0.0; fm], mid: vec![NONE; fm] };
-    let mut bwd = Csr { off: b_cnt.clone(), to: vec![0; bm], w: vec![0.0; bm], mid: vec![NONE; bm] };
+    let mut fwd = Csr {
+        off: f_cnt.clone(),
+        to: vec![0; fm],
+        w: vec![0.0; fm],
+        mid: vec![NONE; fm],
+    };
+    let mut bwd = Csr {
+        off: b_cnt.clone(),
+        to: vec![0; bm],
+        w: vec![0.0; bm],
+        mid: vec![NONE; bm],
+    };
     let mut fc = f_cnt;
     let mut bc = b_cnt;
     for (&(u, w), &(weight, mid)) in edges {
@@ -540,7 +602,9 @@ impl PartialOrd for OrdF {
 }
 impl Ord for OrdF {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-        self.0.partial_cmp(&o.0).unwrap_or(std::cmp::Ordering::Equal)
+        self.0
+            .partial_cmp(&o.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
     }
 }
 
@@ -615,7 +679,11 @@ impl TurnCh {
         let osm_ids: Vec<i64> = (0..e_count as i64).collect();
         let expanded = Graph::from_edges(coords, osm_ids, raw, "expanded".into());
         let ch = Ch::build(&expanded, Metric::Time); // weights already baked in
-        TurnCh { ch, edge_src, metric }
+        TurnCh {
+            ch,
+            edge_src,
+            metric,
+        }
     }
 
     /// Snapped turn-aware route between two projected points, or `None`.
@@ -641,7 +709,12 @@ impl TurnCh {
             } else {
                 return None;
             };
-            return Some(Path { time_s: time, length_m: len, nodes: vec![], geom: vec![origin.point, dest.point] });
+            return Some(Path {
+                time_s: time,
+                length_m: len,
+                nodes: vec![],
+                geom: vec![origin.point, dest.point],
+            });
         }
 
         // Departure edges (original) with partial cost out of the origin.
@@ -649,22 +722,42 @@ impl TurnCh {
         let mut deps: Vec<(u32, f64, f64, f64)> = Vec::new(); // (edge, metric, time, len)
         if let Some(e) = so.fwd {
             let f = 1.0 - origin.t;
-            deps.push((e, f * cost(e as usize), f * so.fwd_time as f64, f * so.len_m as f64));
+            deps.push((
+                e,
+                f * cost(e as usize),
+                f * so.fwd_time as f64,
+                f * so.len_m as f64,
+            ));
         }
         if let Some(e) = so.rev {
             let f = origin.t;
-            deps.push((e, f * cost(e as usize), f * so.rev_time as f64, f * so.len_m as f64));
+            deps.push((
+                e,
+                f * cost(e as usize),
+                f * so.rev_time as f64,
+                f * so.len_m as f64,
+            ));
         }
         // Arrival edges (original) with partial cost in to the destination.
         let sd = idx.segment(dest.seg);
         let mut arrs: Vec<(u32, f64, f64, f64)> = Vec::new();
         if let Some(e) = sd.fwd {
             let f = dest.t;
-            arrs.push((e, f * cost(e as usize), f * sd.fwd_time as f64, f * sd.len_m as f64));
+            arrs.push((
+                e,
+                f * cost(e as usize),
+                f * sd.fwd_time as f64,
+                f * sd.len_m as f64,
+            ));
         }
         if let Some(e) = sd.rev {
             let f = 1.0 - dest.t;
-            arrs.push((e, f * cost(e as usize), f * sd.rev_time as f64, f * sd.len_m as f64));
+            arrs.push((
+                e,
+                f * cost(e as usize),
+                f * sd.rev_time as f64,
+                f * sd.len_m as f64,
+            ));
         }
 
         // (metric, expanded_nodes, dep(time,len), arr(time,len))
@@ -691,7 +784,10 @@ impl TurnCh {
         let interior: Vec<u32> = if expanded_nodes.len() <= 1 {
             Vec::new()
         } else {
-            expanded_nodes[..expanded_nodes.len() - 1].iter().map(|&e| g.edge_target(e as usize)).collect()
+            expanded_nodes[..expanded_nodes.len() - 1]
+                .iter()
+                .map(|&e| g.edge_target(e as usize))
+                .collect()
         };
         for w in interior.windows(2) {
             if let Some(e) = g.neighbors(w[0]).find(|e| e.to == w[1]) {
@@ -703,7 +799,12 @@ impl TurnCh {
         geom.push(origin.point);
         geom.extend(g.path_geometry(&interior));
         geom.push(dest.point);
-        Some(Path { time_s: time, length_m: length, nodes: interior, geom })
+        Some(Path {
+            time_s: time,
+            length_m: length,
+            nodes: interior,
+            geom,
+        })
     }
 }
 
@@ -783,9 +884,13 @@ mod tests {
         // extra chords
         let mut x = seed;
         for _ in 0..n * 3 {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let a = (x >> 33) as u32 % n;
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let b = (x >> 33) as u32 % n;
             if a == b {
                 continue;
@@ -858,7 +963,11 @@ mod tests {
                             b.time_s
                         ),
                         (a, b) => {
-                            panic!("{o:?}->{d:?}: reachability mismatch {:?} {:?}", a.is_some(), b.is_some())
+                            panic!(
+                                "{o:?}->{d:?}: reachability mismatch {:?} {:?}",
+                                a.is_some(),
+                                b.is_some()
+                            )
                         }
                     }
                 }
@@ -923,22 +1032,42 @@ mod tests {
                 }
             }
         }
-        assert!((got - best).abs() < 1e-6, "query_multi {got} vs brute force {best}");
-        assert!((got - 4.0).abs() < 1e-6, "expected the (2,0.0)->(6,0.0) combo to win, got {got}");
+        assert!(
+            (got - best).abs() < 1e-6,
+            "query_multi {got} vs brute force {best}"
+        );
+        assert!(
+            (got - 4.0).abs() < 1e-6,
+            "expected the (2,0.0)->(6,0.0) combo to win, got {got}"
+        );
 
         // The returned path must actually start/end at one of the seeds, and
         // its true edge-summed weight plus that seed's offsets must equal
         // the reported total.
         let first = *nodes.first().unwrap();
         let last = *nodes.last().unwrap();
-        let s_off = srcs.iter().find(|&&(n, _)| n == first).expect("starts at a src").1;
-        let d_off = dsts.iter().find(|&&(n, _)| n == last).expect("ends at a dst").1;
+        let s_off = srcs
+            .iter()
+            .find(|&&(n, _)| n == first)
+            .expect("starts at a src")
+            .1;
+        let d_off = dsts
+            .iter()
+            .find(|&&(n, _)| n == last)
+            .expect("ends at a dst")
+            .1;
         let mut sum = 0.0;
         for pair in nodes.windows(2) {
-            let e = g.neighbors(pair[0]).find(|e| e.to == pair[1]).expect("edge exists");
+            let e = g
+                .neighbors(pair[0])
+                .find(|e| e.to == pair[1])
+                .expect("edge exists");
             sum += e.time_s as f64;
         }
-        assert!((sum + s_off + d_off - got).abs() < 1e-6, "path sum {sum} + offsets vs reported {got}");
+        assert!(
+            (sum + s_off + d_off - got).abs() < 1e-6,
+            "path sum {sum} + offsets vs reported {got}"
+        );
     }
 
     #[test]
@@ -953,7 +1082,10 @@ mod tests {
         assert_eq!(*nodes.last().unwrap(), 30);
         let mut sum = 0.0;
         for pair in nodes.windows(2) {
-            let e = g.neighbors(pair[0]).find(|e| e.to == pair[1]).expect("edge exists");
+            let e = g
+                .neighbors(pair[0])
+                .find(|e| e.to == pair[1])
+                .expect("edge exists");
             sum += e.time_s as f64;
         }
         assert!((sum - w).abs() < 1e-6, "path sum {sum} vs reported {w}");

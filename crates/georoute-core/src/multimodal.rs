@@ -24,9 +24,18 @@ use crate::{endpoint_seed, geo::convex_hull};
 #[derive(Debug, Clone)]
 pub enum Leg {
     /// Walking between two `[lon, lat]` points.
-    Walk { from: [f64; 2], to: [f64; 2], seconds: f64 },
+    Walk {
+        from: [f64; 2],
+        to: [f64; 2],
+        seconds: f64,
+    },
     /// Riding transit from `from_stop` to `to_stop` (stop indices).
-    Ride { from_stop: u32, to_stop: u32, depart_s: i32, arrive_s: i32 },
+    Ride {
+        from_stop: u32,
+        to_stop: u32,
+        depart_s: i32,
+        arrive_s: i32,
+    },
 }
 
 /// A full door-to-door itinerary with absolute departure/arrival seconds.
@@ -61,9 +70,18 @@ impl<'a> Multimodal<'a> {
         let stop_seed = tt
             .stops
             .iter()
-            .map(|s| idx.snap([s.lon, s.lat]).map(|sn| endpoint_seed(g, idx, &sn)).unwrap_or((u32::MAX, 0.0)))
+            .map(|s| {
+                idx.snap([s.lon, s.lat])
+                    .map(|sn| endpoint_seed(g, idx, &sn))
+                    .unwrap_or((u32::MAX, 0.0))
+            })
             .collect();
-        Multimodal { g, idx, tt, stop_seed }
+        Multimodal {
+            g,
+            idx,
+            tt,
+            stop_seed,
+        }
     }
 
     /// Door-to-door reachability from `origin` leaving at `departure_s` (seconds
@@ -161,7 +179,9 @@ impl<'a> Multimodal<'a> {
                 }
             }
         }
-        let (arr, journey) = self.tt.raptor_journey(&sources, max_rounds, dep + max_s as i32);
+        let (arr, journey) = self
+            .tt
+            .raptor_journey(&sources, max_rounds, dep + max_s as i32);
         // foot is symmetric, so seeding at `dnode` gives "distance from dest".
         let egress = one_to_all_multi(self.g, &[(dnode, d_offset)], Some(max_s));
 
@@ -183,7 +203,11 @@ impl<'a> Multimodal<'a> {
         let direct = egress[onode as usize] + o_offset;
         let direct_arrive = departure_s + direct;
         let walk_only = || Itinerary {
-            legs: vec![Leg::Walk { from: origin, to: dest, seconds: direct }],
+            legs: vec![Leg::Walk {
+                from: origin,
+                to: dest,
+                seconds: direct,
+            }],
             depart_s: departure_s,
             arrive_s: direct_arrive,
         };
@@ -207,11 +231,25 @@ impl<'a> Multimodal<'a> {
         }];
         for leg in stop_legs {
             match leg {
-                StopLeg::Ride { board, alight, depart_s, arrive_s } => {
-                    legs.push(Leg::Ride { from_stop: board, to_stop: alight, depart_s, arrive_s });
+                StopLeg::Ride {
+                    board,
+                    alight,
+                    depart_s,
+                    arrive_s,
+                } => {
+                    legs.push(Leg::Ride {
+                        from_stop: board,
+                        to_stop: alight,
+                        depart_s,
+                        arrive_s,
+                    });
                 }
                 StopLeg::Transfer { from, to, walk_s } => {
-                    legs.push(Leg::Walk { from: coord(from), to: coord(to), seconds: walk_s as f64 });
+                    legs.push(Leg::Walk {
+                        from: coord(from),
+                        to: coord(to),
+                        seconds: walk_s as f64,
+                    });
                 }
             }
         }
@@ -220,7 +258,11 @@ impl<'a> Multimodal<'a> {
             to: dest,
             seconds: self.stop_seed[e as usize].1 + egress[self.stop_seed[e as usize].0 as usize],
         });
-        Some(Itinerary { legs, depart_s: departure_s, arrive_s: best_arrive })
+        Some(Itinerary {
+            legs,
+            depart_s: departure_s,
+            arrive_s: best_arrive,
+        })
     }
 
     /// Multimodal two-step floating catchment area (2SFCA) accessibility.
@@ -247,7 +289,12 @@ impl<'a> Multimodal<'a> {
         // last-mile walk offset (see `endpoint_seed`).
         let demand_seed: Vec<(u32, f64)> = demand
             .iter()
-            .map(|(c, _)| self.idx.snap(*c).map(|s| endpoint_seed(self.g, self.idx, &s)).unwrap_or((u32::MAX, 0.0)))
+            .map(|(c, _)| {
+                self.idx
+                    .snap(*c)
+                    .map(|s| endpoint_seed(self.g, self.idx, &s))
+                    .unwrap_or((u32::MAX, 0.0))
+            })
             .collect();
 
         // Step 1: per-supply weighted ratio + door-to-door time to each demand.
@@ -278,7 +325,10 @@ impl<'a> Multimodal<'a> {
         // Step 2: weighted sum of ratios of supplies reaching each demand.
         (0..demand.len())
             .map(|i| {
-                per_supply.iter().map(|(r, times)| r * decay.weight(times[i], catchment_s)).sum()
+                per_supply
+                    .iter()
+                    .map(|(r, times)| r * decay.weight(times[i], catchment_s))
+                    .sum()
             })
             .collect()
     }
@@ -330,13 +380,31 @@ mod tests {
 
         // Stops A,B,C at the graph node coordinates so they snap exactly.
         let stops = vec![
-            Stop { id: "A".into(), name: "A".into(), lon: 0.001, lat: 0.0 },
-            Stop { id: "B".into(), name: "B".into(), lon: 0.010, lat: 0.0 },
-            Stop { id: "C".into(), name: "C".into(), lon: 0.019, lat: 0.0 },
+            Stop {
+                id: "A".into(),
+                name: "A".into(),
+                lon: 0.001,
+                lat: 0.0,
+            },
+            Stop {
+                id: "B".into(),
+                name: "B".into(),
+                lon: 0.010,
+                lat: 0.0,
+            },
+            Stop {
+                id: "C".into(),
+                name: "C".into(),
+                lon: 0.019,
+                lat: 0.0,
+            },
         ];
         // One trip A(08:00)→B(08:01)→C(08:02): ~120 s to cross what walking
         // takes ~1440 s.
-        let routes = vec![(vec![0, 1, 2], vec![vec![(28800, 28800), (28860, 28860), (28920, 28920)]])];
+        let routes = vec![(
+            vec![0, 1, 2],
+            vec![vec![(28800, 28800), (28860, 28860), (28920, 28920)]],
+        )];
         let tt = Timetable::from_raw(stops, routes, 50.0);
         (g, tt)
     }
@@ -349,7 +417,9 @@ mod tests {
 
         // Depart 07:58 from the origin O; destination D is past stop C.
         let dep = 28680.0; // 07:58:00
-        let t = mm.travel_time([0.0, 0.0], [0.020, 0.0], dep, 3600.0, 3).unwrap();
+        let t = mm
+            .travel_time([0.0, 0.0], [0.020, 0.0], dep, 3600.0, 3)
+            .unwrap();
         // Walk O→A (~80 s, arrive 07:59:20) + wait to 08:00 + ride to C (08:02) +
         // walk C→D (~80 s) ⇒ elapsed ≈ 08:02:80 − 07:58 ≈ 320 s.
         assert!(t < 400.0, "expected transit-based ~320 s, got {t}");
@@ -364,12 +434,19 @@ mod tests {
         let (g, tt) = scene();
         let idx = SpatialIndex::build(&g);
         let mm = Multimodal::new(&g, &idx, &tt);
-        let it = mm.itinerary([0.0, 0.0], [0.020, 0.0], 28680.0, 3600.0, 3).unwrap();
+        let it = mm
+            .itinerary([0.0, 0.0], [0.020, 0.0], 28680.0, 3600.0, 3)
+            .unwrap();
         // walk O→A, ride A→C, walk C→D.
         assert_eq!(it.legs.len(), 3, "{:?}", it.legs);
         assert!(matches!(it.legs[0], Leg::Walk { .. }));
         match it.legs[1] {
-            Leg::Ride { from_stop, to_stop, depart_s, arrive_s } => {
+            Leg::Ride {
+                from_stop,
+                to_stop,
+                depart_s,
+                arrive_s,
+            } => {
                 assert_eq!(from_stop, 0); // A
                 assert_eq!(to_stop, 2); // C
                 assert_eq!(depart_s, 28800);
@@ -386,7 +463,9 @@ mod tests {
         let idx = SpatialIndex::build(&g);
         let mm = Multimodal::new(&g, &idx, &tt);
         // O to A is a short walk; transit offers nothing ⇒ single walk leg.
-        let it = mm.itinerary([0.0, 0.0], [0.001, 0.0], 28680.0, 3600.0, 3).unwrap();
+        let it = mm
+            .itinerary([0.0, 0.0], [0.001, 0.0], 28680.0, 3600.0, 3)
+            .unwrap();
         assert_eq!(it.legs.len(), 1);
         assert!(matches!(it.legs[0], Leg::Walk { .. }));
     }
@@ -439,7 +518,10 @@ mod tests {
         let off_node = mm.travel_time(off_origin, dest, dep, 3600.0, 3).unwrap();
 
         let expected_extra = haversine(off_origin, [0.0, 0.0]) / g.max_speed_mps();
-        assert!(expected_extra > 1.0, "test setup should yield a nontrivial offset: {expected_extra}");
+        assert!(
+            expected_extra > 1.0,
+            "test setup should yield a nontrivial offset: {expected_extra}"
+        );
         assert!(
             (off_node - on_node - expected_extra).abs() < 1e-6,
             "on_node={on_node} off_node={off_node} expected_extra={expected_extra}"

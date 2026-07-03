@@ -96,14 +96,23 @@ pub fn graph_from_pbf<P: AsRef<Path>>(path: P, profile: &Profile) -> Result<Grap
             let Some(base_kmh) = profile.speed_kmh(&highway) else {
                 return;
             };
-            if effective_access(access.as_deref(), vehicle.as_deref(), motor_vehicle.as_deref(), foot.as_deref(), profile.motorized)
-                .is_some_and(|v| !access_permits(v))
+            if effective_access(
+                access.as_deref(),
+                vehicle.as_deref(),
+                motor_vehicle.as_deref(),
+                foot.as_deref(),
+                profile.motorized,
+            )
+            .is_some_and(|v| !access_permits(v))
             {
                 return;
             }
 
             let kmh = if profile.respect_oneway {
-                maxspeed.as_deref().and_then(parse_maxspeed).unwrap_or(base_kmh)
+                maxspeed
+                    .as_deref()
+                    .and_then(parse_maxspeed)
+                    .unwrap_or(base_kmh)
             } else {
                 base_kmh
             };
@@ -186,7 +195,9 @@ pub fn graph_from_pbf<P: AsRef<Path>>(path: P, profile: &Profile) -> Result<Grap
     }
     let via_nodes: HashSet<i64> = raw_restrictions.iter().map(|r| r.via_node).collect();
     let is_vertex = |id: i64| {
-        node_refs.get(&id).copied().unwrap_or(0) > 1 || via_nodes.contains(&id) || blocked_nodes.contains(&id)
+        node_refs.get(&id).copied().unwrap_or(0) > 1
+            || via_nodes.contains(&id)
+            || blocked_nodes.contains(&id)
     };
 
     // --- Assign dense node indices and build edges (compacting chains) -----
@@ -263,7 +274,13 @@ pub fn graph_from_pbf<P: AsRef<Path>>(path: P, profile: &Profile) -> Result<Grap
         );
     }
 
-    Ok(Graph::from_edges_with(coords, osm_ids, edges, restrictions, profile.name.clone()))
+    Ok(Graph::from_edges_with(
+        coords,
+        osm_ids,
+        edges,
+        restrictions,
+        profile.name.clone(),
+    ))
 }
 
 /// Discard every node not in the graph's giant strongly connected component
@@ -340,7 +357,12 @@ fn keep_giant_component(
         sizes.push(size);
     }
 
-    let Some(giant) = sizes.iter().enumerate().max_by_key(|&(_, &s)| s).map(|(i, _)| i as u32) else {
+    let Some(giant) = sizes
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, &s)| s)
+        .map(|(i, _)| i as u32)
+    else {
         return vec![None; n];
     };
 
@@ -411,7 +433,13 @@ fn emit_chain(
     }
     let (Some(a), Some(b)) = (
         intern(refs[0], coords_by_osm, index_of, coords, osm_ids),
-        intern(*refs.last().unwrap(), coords_by_osm, index_of, coords, osm_ids),
+        intern(
+            *refs.last().unwrap(),
+            coords_by_osm,
+            index_of,
+            coords,
+            osm_ids,
+        ),
     ) else {
         return;
     };
@@ -421,8 +449,10 @@ fn emit_chain(
 
     // Interior points are pure geometry — looked up directly, never interned
     // as graph vertices (that's the whole point of compaction).
-    let interior: Vec<[f64; 2]> =
-        refs[1..refs.len() - 1].iter().filter_map(|id| coords_by_osm.get(id).copied()).collect();
+    let interior: Vec<[f64; 2]> = refs[1..refs.len() - 1]
+        .iter()
+        .filter_map(|id| coords_by_osm.get(id).copied())
+        .collect();
 
     let mut len_m = 0.0;
     let mut prev = coords[a as usize];
@@ -522,7 +552,10 @@ fn resolve_direction(
 fn parse_maxspeed(value: &str) -> Option<f64> {
     let v = value.trim();
     let is_mph = v.to_ascii_lowercase().contains("mph");
-    let num: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let num: String = v
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
     let n: f64 = num.parse().ok()?;
     if n <= 0.0 {
         return None;
@@ -559,7 +592,8 @@ fn access_permits(value: &str) -> bool {
 /// node wins; absent one, fall back to each `barrier` value's usual default
 /// (e.g. a bollard stops cars but not pedestrians; a gate stops everyone).
 fn node_is_blocked<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>, motorized: bool) -> bool {
-    let (mut barrier, mut access, mut vehicle, mut motor_vehicle, mut foot) = (None, None, None, None, None);
+    let (mut barrier, mut access, mut vehicle, mut motor_vehicle, mut foot) =
+        (None, None, None, None, None);
     for (k, v) in tags {
         match k {
             "barrier" => barrier = Some(v),
@@ -602,11 +636,26 @@ mod tests {
 
     #[test]
     fn direction_rules() {
-        assert_eq!(resolve_direction(false, Some("yes"), false, "residential"), (true, true));
-        assert_eq!(resolve_direction(true, Some("yes"), false, "primary"), (true, false));
-        assert_eq!(resolve_direction(true, Some("-1"), false, "primary"), (false, true));
-        assert_eq!(resolve_direction(true, None, false, "motorway"), (true, false));
-        assert_eq!(resolve_direction(true, None, false, "residential"), (true, true));
+        assert_eq!(
+            resolve_direction(false, Some("yes"), false, "residential"),
+            (true, true)
+        );
+        assert_eq!(
+            resolve_direction(true, Some("yes"), false, "primary"),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_direction(true, Some("-1"), false, "primary"),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_direction(true, None, false, "motorway"),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_direction(true, None, false, "residential"),
+            (true, true)
+        );
     }
 
     #[test]
@@ -622,17 +671,39 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let way = WaySkeleton { refs: vec![1, 2, 3, 4], speed_mps: 10.0, bidirectional: true, way_id: 0 };
+        let way = WaySkeleton {
+            refs: vec![1, 2, 3, 4],
+            speed_mps: 10.0,
+            bidirectional: true,
+            way_id: 0,
+        };
 
         let mut index_of = HashMap::new();
         let mut coords = Vec::new();
         let mut osm_ids = Vec::new();
         let mut edges = Vec::new();
-        emit_chain(&way.refs, &way, &coords_by_osm, &HashSet::new(), &mut index_of, &mut coords, &mut osm_ids, &mut edges);
+        emit_chain(
+            &way.refs,
+            &way,
+            &coords_by_osm,
+            &HashSet::new(),
+            &mut index_of,
+            &mut coords,
+            &mut osm_ids,
+            &mut edges,
+        );
 
-        assert_eq!(coords.len(), 2, "only the two endpoints should be interned as vertices");
+        assert_eq!(
+            coords.len(),
+            2,
+            "only the two endpoints should be interned as vertices"
+        );
         assert_eq!(osm_ids, vec![1, 4]);
-        assert_eq!(edges.len(), 2, "one forward + one backward edge (bidirectional)");
+        assert_eq!(
+            edges.len(),
+            2,
+            "one forward + one backward edge (bidirectional)"
+        );
 
         let expected_len = haversine([-70.0, -33.0], [-70.001, -33.0])
             + haversine([-70.001, -33.0], [-70.002, -33.0])
@@ -647,7 +718,11 @@ mod tests {
 
         let bwd = &edges[1];
         assert_eq!((bwd.from, bwd.to), (1, 0));
-        assert_eq!(bwd.geom, vec![[-70.002, -33.0], [-70.001, -33.0]], "backward geometry is reversed");
+        assert_eq!(
+            bwd.geom,
+            vec![[-70.002, -33.0], [-70.001, -33.0]],
+            "backward geometry is reversed"
+        );
         assert!((bwd.length_m - fwd.length_m).abs() < 1e-3);
     }
 
@@ -656,9 +731,20 @@ mod tests {
         // Same shape, but node 3 is a turn-restriction via-node: it must stay
         // a vertex even though nothing else references it, splitting the way
         // into 1->3 (interior [2]) and 3->4 (no interior left).
-        let coords_by_osm: HashMap<i64, [f64; 2]> =
-            [(1, [0.0, 0.0]), (2, [1.0, 0.0]), (3, [2.0, 0.0]), (4, [3.0, 0.0])].into_iter().collect();
-        let way = WaySkeleton { refs: vec![1, 2, 3, 4], speed_mps: 10.0, bidirectional: false, way_id: 0 };
+        let coords_by_osm: HashMap<i64, [f64; 2]> = [
+            (1, [0.0, 0.0]),
+            (2, [1.0, 0.0]),
+            (3, [2.0, 0.0]),
+            (4, [3.0, 0.0]),
+        ]
+        .into_iter()
+        .collect();
+        let way = WaySkeleton {
+            refs: vec![1, 2, 3, 4],
+            speed_mps: 10.0,
+            bidirectional: false,
+            way_id: 0,
+        };
         let via_nodes: HashSet<i64> = [3].into_iter().collect();
         let node_refs: HashMap<i64, u32> = way.refs.iter().map(|&r| (r, 1)).collect();
         let is_vertex =
@@ -699,9 +785,20 @@ mod tests {
         // Same shape, but node 3 is a gate the car profile can't pass: both
         // 1->3 and 3->4 must be dropped even though 3 is now forced to be a
         // vertex, leaving no edge at all (no edge should ever cross a barrier).
-        let coords_by_osm: HashMap<i64, [f64; 2]> =
-            [(1, [0.0, 0.0]), (2, [1.0, 0.0]), (3, [2.0, 0.0]), (4, [3.0, 0.0])].into_iter().collect();
-        let way = WaySkeleton { refs: vec![1, 2, 3, 4], speed_mps: 10.0, bidirectional: false, way_id: 0 };
+        let coords_by_osm: HashMap<i64, [f64; 2]> = [
+            (1, [0.0, 0.0]),
+            (2, [1.0, 0.0]),
+            (3, [2.0, 0.0]),
+            (4, [3.0, 0.0]),
+        ]
+        .into_iter()
+        .collect();
+        let way = WaySkeleton {
+            refs: vec![1, 2, 3, 4],
+            speed_mps: 10.0,
+            bidirectional: false,
+            way_id: 0,
+        };
         let blocked: HashSet<i64> = [3].into_iter().collect();
         let node_refs: HashMap<i64, u32> = way.refs.iter().map(|&r| (r, 1)).collect();
         let is_vertex =
@@ -716,7 +813,16 @@ mod tests {
         let mut start = 0usize;
         for i in 1..n {
             if i == n - 1 || is_vertex(refs[i]) {
-                emit_chain(&refs[start..=i], &way, &coords_by_osm, &blocked, &mut index_of, &mut coords, &mut osm_ids, &mut edges);
+                emit_chain(
+                    &refs[start..=i],
+                    &way,
+                    &coords_by_osm,
+                    &blocked,
+                    &mut index_of,
+                    &mut coords,
+                    &mut osm_ids,
+                    &mut edges,
+                );
                 start = i;
             }
         }
@@ -726,10 +832,22 @@ mod tests {
 
     #[test]
     fn access_hierarchy_prefers_the_most_specific_tag() {
-        assert_eq!(effective_access(Some("no"), None, Some("yes"), None, true), Some("yes"));
-        assert_eq!(effective_access(Some("no"), Some("yes"), None, None, true), Some("yes"));
-        assert_eq!(effective_access(Some("private"), None, None, Some("yes"), false), Some("yes"));
-        assert_eq!(effective_access(Some("yes"), None, None, None, false), Some("yes"));
+        assert_eq!(
+            effective_access(Some("no"), None, Some("yes"), None, true),
+            Some("yes")
+        );
+        assert_eq!(
+            effective_access(Some("no"), Some("yes"), None, None, true),
+            Some("yes")
+        );
+        assert_eq!(
+            effective_access(Some("private"), None, None, Some("yes"), false),
+            Some("yes")
+        );
+        assert_eq!(
+            effective_access(Some("yes"), None, None, None, false),
+            Some("yes")
+        );
         assert_eq!(effective_access(None, None, None, None, true), None);
     }
 
@@ -822,13 +940,24 @@ mod tests {
 
         let remap = keep_giant_component(&mut coords, &mut osm_ids, &mut edges);
 
-        assert_eq!(osm_ids, vec![0, 1, 2, 3], "only the giant 4-node loop survives");
-        assert_eq!(edges.len(), 8, "the bridge and the 3-node island's edges are gone");
+        assert_eq!(
+            osm_ids,
+            vec![0, 1, 2, 3],
+            "only the giant 4-node loop survives"
+        );
+        assert_eq!(
+            edges.len(),
+            8,
+            "the bridge and the 3-node island's edges are gone"
+        );
         assert_eq!(remap[4], None);
         assert_eq!(remap[5], None);
         assert_eq!(remap[6], None);
         for e in &edges {
-            assert!(e.from < 4 && e.to < 4, "no surviving edge should reference a dropped node");
+            assert!(
+                e.from < 4 && e.to < 4,
+                "no surviving edge should reference a dropped node"
+            );
         }
     }
 }

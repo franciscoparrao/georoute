@@ -50,7 +50,11 @@ pub fn astar_path(g: &Graph, src: u32, dst: u32) -> Option<Path> {
     let mut heap = BinaryHeap::new();
 
     dist[src as usize] = 0.0;
-    heap.push(State { est: h(src), cost: 0.0, node: src });
+    heap.push(State {
+        est: h(src),
+        cost: 0.0,
+        node: src,
+    });
 
     while let Some(State { cost, node, .. }) = heap.pop() {
         if node == dst {
@@ -89,7 +93,12 @@ fn reconstruct(g: &Graph, prev: &[u32], src: u32, dst: u32, time_s: f64) -> Path
             length_m += e.length_m as f64;
         }
     }
-    Path { time_s, length_m, nodes, geom: Vec::new() }
+    Path {
+        time_s,
+        length_m,
+        nodes,
+        geom: Vec::new(),
+    }
 }
 
 #[cfg(test)]

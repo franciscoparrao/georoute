@@ -86,7 +86,18 @@ pub fn path_from_nodes(
 ) -> Path {
     let seed_node = nodes.first().copied().unwrap_or(0);
     let target_node = nodes.last().copied().unwrap_or(0);
-    algo::finish(g, origin, dest, seeds, targets, algo::SearchOut { nodes: nodes.to_vec(), seed_node, target_node })
+    algo::finish(
+        g,
+        origin,
+        dest,
+        seeds,
+        targets,
+        algo::SearchOut {
+            nodes: nodes.to_vec(),
+            seed_node,
+            target_node,
+        },
+    )
 }
 
 /// Render a routed [`Path`] as a GeoJSON `Feature` with a `LineString`

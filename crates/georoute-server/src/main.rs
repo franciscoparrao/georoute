@@ -31,7 +31,10 @@ use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
 use georoute_core::{Graph, endpoint_node, path_from_nodes, path_to_geojson};
 
 #[derive(Parser)]
-#[command(name = "georoute-server", about = "HTTP routing & accessibility server")]
+#[command(
+    name = "georoute-server",
+    about = "HTTP routing & accessibility server"
+)]
 struct Args {
     /// Graph file from `georoute build`.
     graph: PathBuf,
@@ -55,7 +58,11 @@ struct AppState {
 
 impl AppState {
     fn checkout(&self) -> ChScratch {
-        self.pool.lock().unwrap().pop().unwrap_or_else(|| ChScratch::new(self.scratch_n))
+        self.pool
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| ChScratch::new(self.scratch_n))
     }
     fn checkin(&self, s: ChScratch) {
         let mut p = self.pool.lock().unwrap();
@@ -72,7 +79,12 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("Loading graph {}...", args.graph.display());
     let g = Graph::from_bytes(&fs::read(&args.graph)?)?;
     let idx = SpatialIndex::build(&g);
-    eprintln!("  {} nodes, {} edges, {} segments", g.num_nodes(), g.num_edges(), idx.len());
+    eprintln!(
+        "  {} nodes, {} edges, {} segments",
+        g.num_nodes(),
+        g.num_edges(),
+        idx.len()
+    );
 
     let (ch, scratch_n, ch_label) = match &args.ch {
         Some(p) => {
@@ -86,7 +98,14 @@ async fn main() -> anyhow::Result<()> {
         None => (None, g.num_nodes(), "none"),
     };
 
-    let state = Arc::new(AppState { g, idx, ch, ch_label, scratch_n, pool: Mutex::new(Vec::new()) });
+    let state = Arc::new(AppState {
+        g,
+        idx,
+        ch,
+        ch_label,
+        scratch_n,
+        pool: Mutex::new(Vec::new()),
+    });
 
     let app = Router::new()
         .route("/health", get(health))
@@ -97,7 +116,10 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
-    println!("georoute-server listening on http://{} (CH: {ch_label})", args.bind);
+    println!(
+        "georoute-server listening on http://{} (CH: {ch_label})",
+        args.bind
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -137,8 +159,14 @@ async fn route(
     // async worker thread so one slow query can't stall every other request.
     let st2 = st.clone();
     let path = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-        let o = st2.idx.snap(from).ok_or_else(|| bad("origin is not near any road"))?;
-        let d = st2.idx.snap(to).ok_or_else(|| bad("destination is not near any road"))?;
+        let o = st2
+            .idx
+            .snap(from)
+            .ok_or_else(|| bad("origin is not near any road"))?;
+        let d = st2
+            .idx
+            .snap(to)
+            .ok_or_else(|| bad("destination is not near any road"))?;
         let ch = if want_ch { st2.ch.as_ref() } else { None };
         let path = match ch {
             Some(StoredCh::Node(ch)) => {
@@ -147,8 +175,16 @@ async fn route(
                 // nearest vertex at zero cost.
                 let seeds = seeds_for(&st2.idx, &o);
                 let targets = targets_for(&st2.idx, &d);
-                let scalar =
-                    |&(n, t, l): &(u32, f64, f64)| (n, if ch.metric() == Metric::Distance { l } else { t });
+                let scalar = |&(n, t, l): &(u32, f64, f64)| {
+                    (
+                        n,
+                        if ch.metric() == Metric::Distance {
+                            l
+                        } else {
+                            t
+                        },
+                    )
+                };
                 let srcs: Vec<(u32, f64)> = seeds.iter().map(scalar).collect();
                 let dsts: Vec<(u32, f64)> = targets.iter().map(scalar).collect();
                 let mut s = st2.checkout();
@@ -165,7 +201,8 @@ async fn route(
             }
             None => {
                 let turns = st2.g.has_restrictions();
-                route_snapped(&st2.g, &st2.idx, &o, &d, true, turns, metric).ok_or_else(not_found)?
+                route_snapped(&st2.g, &st2.idx, &o, &d, true, turns, metric)
+                    .ok_or_else(not_found)?
             }
         };
         Ok(path)
@@ -201,7 +238,10 @@ async fn isochrone(
     // subgraph; keep it off the async worker thread.
     let st2 = st.clone();
     let body = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-        let o = st2.idx.snap(from).ok_or_else(|| bad("origin is not near any road"))?;
+        let o = st2
+            .idx
+            .snap(from)
+            .ok_or_else(|| bad("origin is not near any road"))?;
         let src = endpoint_node(&st2.idx, &o);
         let isos = isochrones(&st2.g, src, &cutoffs);
         Ok(isochrones_to_geojson(&isos))
@@ -247,7 +287,11 @@ async fn matrix(
         }
         let m = od_matrix(&st2.g, &origins, &dests);
         Ok(m.iter()
-            .map(|row| row.iter().map(|&s| s.is_finite().then_some(s / 60.0)).collect())
+            .map(|row| {
+                row.iter()
+                    .map(|&s| s.is_finite().then_some(s / 60.0))
+                    .collect()
+            })
             .collect())
     })
     .await
@@ -295,7 +339,9 @@ async fn access(
         let (demand, _) = snap_places_indexed(&st2.idx, valued(&req.demand), req.max_snap);
         let (supply, _) = snap_places_indexed(&st2.idx, valued(&req.supply), req.max_snap);
         if demand.is_empty() || supply.is_empty() {
-            return Err(bad("need at least one demand and one supply point after snapping"));
+            return Err(bad(
+                "need at least one demand and one supply point after snapping",
+            ));
         }
         Ok(two_sfca(&st2.g, &demand, &supply, req.minutes * 60.0))
     })
@@ -305,7 +351,11 @@ async fn access(
     Ok(Json(
         scores
             .into_iter()
-            .map(|s| AccessScoreJson { lon: s.coord[0], lat: s.coord[1], access: s.access })
+            .map(|s| AccessScoreJson {
+                lon: s.coord[0],
+                lat: s.coord[1],
+                access: s.access,
+            })
             .collect(),
     ))
 }
@@ -318,7 +368,10 @@ fn bad(msg: impl Into<String>) -> ApiError {
     (StatusCode::BAD_REQUEST, msg.into())
 }
 fn not_found() -> ApiError {
-    (StatusCode::NOT_FOUND, "no route found between the given points".into())
+    (
+        StatusCode::NOT_FOUND,
+        "no route found between the given points".into(),
+    )
 }
 fn internal(msg: impl Into<String>) -> ApiError {
     (StatusCode::INTERNAL_SERVER_ERROR, msg.into())
@@ -365,8 +418,14 @@ fn parse_metric(m: Option<&str>) -> Result<Metric, ApiError> {
 }
 
 fn labeled(pts: &[[f64; 2]]) -> Vec<(String, [f64; 2], f64)> {
-    pts.iter().enumerate().map(|(i, &c)| (i.to_string(), c, 1.0)).collect()
+    pts.iter()
+        .enumerate()
+        .map(|(i, &c)| (i.to_string(), c, 1.0))
+        .collect()
 }
 fn valued(pts: &[[f64; 3]]) -> Vec<(String, [f64; 2], f64)> {
-    pts.iter().enumerate().map(|(i, &c)| (i.to_string(), [c[0], c[1]], c[2])).collect()
+    pts.iter()
+        .enumerate()
+        .map(|(i, &c)| (i.to_string(), [c[0], c[1]], c[2]))
+        .collect()
 }

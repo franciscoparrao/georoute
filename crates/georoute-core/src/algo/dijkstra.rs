@@ -63,7 +63,10 @@ pub fn dijkstra_path(g: &Graph, src: u32, dst: u32) -> Option<Path> {
     let mut heap = BinaryHeap::new();
 
     dist[src as usize] = 0.0;
-    heap.push(State { cost: 0.0, node: src });
+    heap.push(State {
+        cost: 0.0,
+        node: src,
+    });
 
     while let Some(State { cost, node }) = heap.pop() {
         if node == dst {
@@ -77,7 +80,10 @@ pub fn dijkstra_path(g: &Graph, src: u32, dst: u32) -> Option<Path> {
             if next < dist[e.to as usize] {
                 dist[e.to as usize] = next;
                 prev[e.to as usize] = node;
-                heap.push(State { cost: next, node: e.to });
+                heap.push(State {
+                    cost: next,
+                    node: e.to,
+                });
             }
         }
     }
@@ -96,7 +102,10 @@ pub fn one_to_all(g: &Graph, src: u32, cutoff_s: Option<f64>) -> Vec<f64> {
     let cutoff = cutoff_s.unwrap_or(f64::INFINITY);
 
     dist[src as usize] = 0.0;
-    heap.push(State { cost: 0.0, node: src });
+    heap.push(State {
+        cost: 0.0,
+        node: src,
+    });
 
     while let Some(State { cost, node }) = heap.pop() {
         if cost > dist[node as usize] {
@@ -106,7 +115,10 @@ pub fn one_to_all(g: &Graph, src: u32, cutoff_s: Option<f64>) -> Vec<f64> {
             let next = cost + e.time_s as f64;
             if next <= cutoff && next < dist[e.to as usize] {
                 dist[e.to as usize] = next;
-                heap.push(State { cost: next, node: e.to });
+                heap.push(State {
+                    cost: next,
+                    node: e.to,
+                });
             }
         }
     }
@@ -140,7 +152,10 @@ pub fn one_to_all_multi(g: &Graph, sources: &[(u32, f64)], cutoff_s: Option<f64>
             let next = cost + e.time_s as f64;
             if next <= cutoff && next < dist[e.to as usize] {
                 dist[e.to as usize] = next;
-                heap.push(State { cost: next, node: e.to });
+                heap.push(State {
+                    cost: next,
+                    node: e.to,
+                });
             }
         }
     }
@@ -165,7 +180,12 @@ fn reconstruct(g: &Graph, prev: &[u32], src: u32, dst: u32, time_s: f64) -> Path
             length_m += e.length_m as f64;
         }
     }
-    Path { time_s, length_m, nodes, geom: Vec::new() }
+    Path {
+        time_s,
+        length_m,
+        nodes,
+        geom: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -199,6 +219,9 @@ mod tests {
         // node 0 reachable at 0, node 1 at 1.0, node 3 at... 2.0 (> cutoff)
         assert_eq!(d[0], 0.0);
         assert!((d[1] - 1.0).abs() < 1e-9);
-        assert!(d[3].is_infinite(), "node 3 beyond cutoff should be unreached");
+        assert!(
+            d[3].is_infinite(),
+            "node 3 beyond cutoff should be unreached"
+        );
     }
 }

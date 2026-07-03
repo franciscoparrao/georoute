@@ -32,7 +32,14 @@ impl RawEdge {
     /// hand-built graphs (tests, the turn-aware CH's expanded graph) where
     /// every edge spans exactly one hop.
     pub fn new(from: u32, to: u32, time_s: f32, length_m: f32, way: u32) -> RawEdge {
-        RawEdge { from, to, time_s, length_m, way, geom: Vec::new() }
+        RawEdge {
+            from,
+            to,
+            time_s,
+            length_m,
+            way,
+            geom: Vec::new(),
+        }
     }
 }
 
@@ -172,7 +179,9 @@ impl Graph {
     /// spliced in between — so a route or CH-reconstructed path renders the
     /// true road curve, not a straight chord between distant junctions.
     pub fn path_geometry(&self, nodes: &[u32]) -> Vec<[f64; 2]> {
-        let Some(&first) = nodes.first() else { return Vec::new() };
+        let Some(&first) = nodes.first() else {
+            return Vec::new();
+        };
         let mut out = Vec::with_capacity(nodes.len());
         out.push(self.coord(first));
         for w in nodes.windows(2) {

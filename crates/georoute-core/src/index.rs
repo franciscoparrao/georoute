@@ -116,7 +116,13 @@ impl SpatialIndex {
             }
         }
 
-        SpatialIndex { segs, grid, cell, min_lon, min_lat }
+        SpatialIndex {
+            segs,
+            grid,
+            cell,
+            min_lon,
+            min_lat,
+        }
     }
 
     /// Number of road segments indexed.
@@ -176,7 +182,12 @@ impl SpatialIndex {
                     let (t, proj) = project(point, s.cu, s.cv);
                     let d = haversine(point, proj);
                     if best.is_none_or(|b| d < b.dist_m) {
-                        *best = Some(Snap { seg: id as usize, point: proj, dist_m: d, t });
+                        *best = Some(Snap {
+                            seg: id as usize,
+                            point: proj,
+                            dist_m: d,
+                            t,
+                        });
                     }
                 }
             }

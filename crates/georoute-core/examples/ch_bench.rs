@@ -13,7 +13,10 @@ use georoute_core::{Profile, osm};
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: ch_bench <pbf> [n]");
-    let nq: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(2000);
+    let nq: usize = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2000);
 
     let g = osm::graph_from_pbf(&path, &Profile::car()).unwrap();
     let n = g.num_nodes();
@@ -55,7 +58,11 @@ fn main() {
             }
         }
     }
-    println!("Correctness: {}/{} match Dijkstra", check - mismatches, check);
+    println!(
+        "Correctness: {}/{} match Dijkstra",
+        check - mismatches,
+        check
+    );
 
     // Timing: CH queries.
     let t = Instant::now();
@@ -84,5 +91,10 @@ fn main() {
     let dij_us = dij_time.as_micros() as f64 / dij_n as f64;
     println!("CH query:       {nq} queries, {:.1} us/query", ch_us);
     println!("Dijkstra query: {dij_n} queries, {:.0} us/query", dij_us);
-    println!("Speedup: {:.0}x  (checksum {:.0}/{:.0})", dij_us / ch_us, acc, acc2);
+    println!(
+        "Speedup: {:.0}x  (checksum {:.0}/{:.0})",
+        dij_us / ch_us,
+        acc,
+        acc2
+    );
 }

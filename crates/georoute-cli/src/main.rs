@@ -17,7 +17,11 @@ use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
 use georoute_core::{Graph, Profile, path_from_nodes, path_to_geojson};
 
 #[derive(Parser)]
-#[command(name = "georoute", version, about = "Routing & accessibility over OSM networks")]
+#[command(
+    name = "georoute",
+    version,
+    about = "Routing & accessibility over OSM networks"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -195,29 +199,95 @@ enum Command {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Build { input, profile, output } => cmd_build(input, &profile, output),
-        Command::Route { graph, from, to, algo, ignore_turns, metric, ch } => {
-            cmd_route(graph, &from, &to, &algo, ignore_turns, metric.as_deref(), ch)
-        }
+        Command::Build {
+            input,
+            profile,
+            output,
+        } => cmd_build(input, &profile, output),
+        Command::Route {
+            graph,
+            from,
+            to,
+            algo,
+            ignore_turns,
+            metric,
+            ch,
+        } => cmd_route(
+            graph,
+            &from,
+            &to,
+            &algo,
+            ignore_turns,
+            metric.as_deref(),
+            ch,
+        ),
         Command::Transit {
-            gtfs, date, from, departure, max_minutes, max_transfers, walk_radius, rt,
+            gtfs,
+            date,
+            from,
+            departure,
+            max_minutes,
+            max_transfers,
+            walk_radius,
+            rt,
         } => cmd_transit(
-            gtfs, date, &from, &departure, max_minutes, max_transfers, walk_radius, rt,
+            gtfs,
+            date,
+            &from,
+            &departure,
+            max_minutes,
+            max_transfers,
+            walk_radius,
+            rt,
         ),
         Command::Multimodal {
-            graph, gtfs, date, from, departure, to, max_minutes, max_transfers, rt,
+            graph,
+            gtfs,
+            date,
+            from,
+            departure,
+            to,
+            max_minutes,
+            max_transfers,
+            rt,
         } => cmd_multimodal(
-            graph, gtfs, date, &from, &departure, to, max_minutes, max_transfers, rt,
+            graph,
+            gtfs,
+            date,
+            &from,
+            &departure,
+            to,
+            max_minutes,
+            max_transfers,
+            rt,
         ),
-        Command::Ch { graph, metric, turns, output } => cmd_ch(graph, &metric, turns, output),
-        Command::Isochrone { graph, from, minutes, concave } => {
-            cmd_isochrone(graph, &from, &minutes, concave)
-        }
-        Command::Matrix { graph, origins, destinations } => {
-            cmd_matrix(graph, origins, destinations)
-        }
+        Command::Ch {
+            graph,
+            metric,
+            turns,
+            output,
+        } => cmd_ch(graph, &metric, turns, output),
+        Command::Isochrone {
+            graph,
+            from,
+            minutes,
+            concave,
+        } => cmd_isochrone(graph, &from, &minutes, concave),
+        Command::Matrix {
+            graph,
+            origins,
+            destinations,
+        } => cmd_matrix(graph, origins, destinations),
         Command::Access {
-            graph, demand, supply, minutes, max_snap, gtfs, date, departure, decay,
+            graph,
+            demand,
+            supply,
+            minutes,
+            max_snap,
+            gtfs,
+            date,
+            departure,
+            decay,
         } => cmd_access(
             graph, demand, supply, minutes, max_snap, gtfs, date, &departure, &decay,
         ),
@@ -227,13 +297,21 @@ fn main() -> Result<()> {
 fn cmd_build(input: PathBuf, profile: &str, output: PathBuf) -> Result<()> {
     let profile = Profile::by_name(profile)
         .ok_or_else(|| anyhow!("unknown profile '{profile}' (use car or foot)"))?;
-    eprintln!("Building graph from {} (profile: {})...", input.display(), profile.name);
+    eprintln!(
+        "Building graph from {} (profile: {})...",
+        input.display(),
+        profile.name
+    );
     let g = georoute_core::osm::graph_from_pbf(&input, &profile)
         .with_context(|| format!("building graph from {}", input.display()))?;
     eprintln!("  {} nodes, {} edges", g.num_nodes(), g.num_edges());
     let bytes = g.to_bytes().map_err(|e| anyhow!("serialize graph: {e}"))?;
     fs::write(&output, &bytes).with_context(|| format!("writing {}", output.display()))?;
-    eprintln!("Wrote {} ({:.1} MB)", output.display(), bytes.len() as f64 / 1e6);
+    eprintln!(
+        "Wrote {} ({:.1} MB)",
+        output.display(),
+        bytes.len() as f64 / 1e6
+    );
     Ok(())
 }
 
@@ -279,14 +357,19 @@ fn cmd_route(
                 let seeds = seeds_for(&idx, &origin);
                 let targets = targets_for(&idx, &dest);
                 let metric = ch.metric();
-                let scalar = |&(n, t, l): &(u32, f64, f64)| (n, if metric == Metric::Distance { l } else { t });
+                let scalar = |&(n, t, l): &(u32, f64, f64)| {
+                    (n, if metric == Metric::Distance { l } else { t })
+                };
                 let srcs: Vec<(u32, f64)> = seeds.iter().map(scalar).collect();
                 let dsts: Vec<(u32, f64)> = targets.iter().map(scalar).collect();
                 let mut scratch = ChScratch::new(g.num_nodes());
                 let (_w, nodes) = ch
                     .query_multi(&mut scratch, &srcs, &dsts)
                     .ok_or_else(|| anyhow!("no route found between the given points"))?;
-                (path_from_nodes(&g, &origin, &dest, &seeds, &targets, &nodes), "CH, turn-agnostic")
+                (
+                    path_from_nodes(&g, &origin, &dest, &seeds, &targets, &nodes),
+                    "CH, turn-agnostic",
+                )
             }
             StoredCh::Turn(tch) => {
                 let mut scratch = ChScratch::new(g.num_edges());
@@ -346,8 +429,8 @@ fn cmd_transit(
     let origin = parse_coord(from)?;
     let dep_s = parse_clock(departure)?;
     eprintln!("Loading GTFS {} for {date}...", gtfs.display());
-    let mut tt = Timetable::from_gtfs(&gtfs, date, 300.0)
-        .map_err(|e| anyhow!("loading GTFS: {e}"))?;
+    let mut tt =
+        Timetable::from_gtfs(&gtfs, date, 300.0).map_err(|e| anyhow!("loading GTFS: {e}"))?;
     apply_rt(&mut tt, rt)?;
     eprintln!(
         "  {} stops, {} routes, {} trips active",
@@ -408,15 +491,23 @@ fn cmd_multimodal(
 
     let g = load_graph(&graph)?;
     if g.profile != "foot" {
-        eprintln!("  warning: graph profile is '{}', expected 'foot' for walking legs", g.profile);
+        eprintln!(
+            "  warning: graph profile is '{}', expected 'foot' for walking legs",
+            g.profile
+        );
     }
     let idx = SpatialIndex::build(&g);
     let origin = parse_coord(from)?;
     let dep = parse_clock(departure)? as f64;
     eprintln!("Loading GTFS {} for {date}...", gtfs.display());
-    let mut tt = Timetable::from_gtfs(&gtfs, date, 300.0).map_err(|e| anyhow!("loading GTFS: {e}"))?;
+    let mut tt =
+        Timetable::from_gtfs(&gtfs, date, 300.0).map_err(|e| anyhow!("loading GTFS: {e}"))?;
     apply_rt(&mut tt, rt)?;
-    eprintln!("  {} stops, {} trips active", tt.num_stops(), tt.num_trips());
+    eprintln!(
+        "  {} stops, {} trips active",
+        tt.num_stops(),
+        tt.num_trips()
+    );
     let mm = Multimodal::new(&g, &idx, &tt);
     let max_s = max_minutes * 60.0;
 
@@ -426,7 +517,11 @@ fn cmd_multimodal(
         let it = mm
             .itinerary(origin, dest, dep, max_s, max_transfers)
             .ok_or_else(|| anyhow!("destination not reachable within {max_minutes:.0} min"))?;
-        eprintln!("door-to-door: {:.1} min, {} legs", it.total_s() / 60.0, it.legs.len());
+        eprintln!(
+            "door-to-door: {:.1} min, {} legs",
+            it.total_s() / 60.0,
+            it.legs.len()
+        );
         let hhmm = |s: f64| format!("{:02}:{:02}", (s as i32 / 3600) % 24, (s as i32 / 60) % 60);
         let legs: Vec<String> = it
             .legs
@@ -466,8 +561,10 @@ fn cmd_multimodal(
         );
     } else {
         let ring = mm.isochrone_ring(origin, dep, max_s, max_transfers);
-        let coords: Vec<String> =
-            ring.iter().map(|p| format!("[{:.6},{:.6}]", p[0], p[1])).collect();
+        let coords: Vec<String> = ring
+            .iter()
+            .map(|p| format!("[{:.6},{:.6}]", p[0], p[1]))
+            .collect();
         eprintln!("isochrone: {} hull vertices", ring.len());
         println!(
             r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{{"minutes":{max_minutes}}},"geometry":{{"type":"Polygon","coordinates":[[{}]]}}}}]}}"#,
@@ -485,7 +582,10 @@ fn apply_rt(tt: &mut georoute_core::transit::Timetable, rt: Option<PathBuf>) -> 
     {
         let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         let n = tt.apply_realtime(&bytes);
-        eprintln!("  applied {n} real-time trip updates from {}", path.display());
+        eprintln!(
+            "  applied {n} real-time trip updates from {}",
+            path.display()
+        );
         Ok(())
     }
     #[cfg(not(feature = "gtfs-rt"))]
@@ -524,9 +624,15 @@ fn cmd_ch(graph: PathBuf, metric: &str, turns: bool, output: PathBuf) -> Result<
         eprintln!("  {} shortcuts in {:.1?}", ch.num_shortcuts(), t.elapsed());
         StoredCh::Node(ch)
     };
-    let bytes = stored.to_bytes().map_err(|e| anyhow!("serialize CH: {e}"))?;
+    let bytes = stored
+        .to_bytes()
+        .map_err(|e| anyhow!("serialize CH: {e}"))?;
     fs::write(&output, &bytes).with_context(|| format!("writing {}", output.display()))?;
-    eprintln!("Wrote {} ({:.1} MB)", output.display(), bytes.len() as f64 / 1e6);
+    eprintln!(
+        "Wrote {} ({:.1} MB)",
+        output.display(),
+        bytes.len() as f64 / 1e6
+    );
     Ok(())
 }
 
@@ -548,7 +654,11 @@ fn cmd_isochrone(graph: PathBuf, from: &str, minutes: &str, concave: Option<f64>
     }
     let isos = isochrones(&g, src, &cutoffs);
     for iso in &isos {
-        eprintln!("  {:.0} min: {} nodes reached", iso.cutoff_s / 60.0, iso.reached_nodes);
+        eprintln!(
+            "  {:.0} min: {} nodes reached",
+            iso.cutoff_s / 60.0,
+            iso.reached_nodes
+        );
     }
     println!("{}", isochrones_to_geojson(&isos));
     Ok(())
@@ -586,8 +696,10 @@ fn emit_concave_isochrones(g: &Graph, src: u32, cutoffs: &[f64], cell_m: f64) {
                 let rings_str: Vec<String> = poly
                     .iter()
                     .map(|r| {
-                        let cs: Vec<String> =
-                            r.iter().map(|p| format!("[{:.6},{:.6}]", p[0], p[1])).collect();
+                        let cs: Vec<String> = r
+                            .iter()
+                            .map(|p| format!("[{:.6},{:.6}]", p[0], p[1]))
+                            .collect();
                         format!("[{}]", cs.join(","))
                     })
                     .collect();
@@ -600,7 +712,10 @@ fn emit_concave_isochrones(g: &Graph, src: u32, cutoffs: &[f64], cell_m: f64) {
             polys.join(",")
         ));
     }
-    println!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","));
+    println!(
+        r#"{{"type":"FeatureCollection","features":[{}]}}"#,
+        features.join(",")
+    );
 }
 
 fn cmd_matrix(graph: PathBuf, origins: PathBuf, destinations: PathBuf) -> Result<()> {
@@ -613,8 +728,9 @@ fn cmd_matrix(graph: PathBuf, origins: PathBuf, destinations: PathBuf) -> Result
 
     let m = od_matrix(&g, &origins, &dests);
     // CSV: origin_id, then one minutes column per destination.
-    let header: Vec<String> =
-        std::iter::once("origin".to_string()).chain(dests.iter().map(|d| d.id.clone())).collect();
+    let header: Vec<String> = std::iter::once("origin".to_string())
+        .chain(dests.iter().map(|d| d.id.clone()))
+        .collect();
     println!("{}", header.join(","));
     for (o, row) in origins.iter().zip(&m) {
         let cells: Vec<String> = std::iter::once(o.id.clone())
@@ -661,12 +777,19 @@ fn cmd_access(
         use georoute_core::transit::Timetable;
         let date = date.context("multimodal --gtfs requires --date YYYYMMDD")?;
         if g.profile != "foot" {
-            eprintln!("  warning: graph profile is '{}', expected 'foot'", g.profile);
+            eprintln!(
+                "  warning: graph profile is '{}', expected 'foot'",
+                g.profile
+            );
         }
         let dep = parse_clock(departure)? as f64;
         eprintln!("Loading GTFS {} for {date}...", gtfs.display());
         let tt = Timetable::from_gtfs(&gtfs, date, 300.0).map_err(|e| anyhow!("GTFS: {e}"))?;
-        eprintln!("  {} stops, {} trips active", tt.num_stops(), tt.num_trips());
+        eprintln!(
+            "  {} stops, {} trips active",
+            tt.num_stops(),
+            tt.num_trips()
+        );
         let mm = Multimodal::new(&g, &idx, &tt);
         let d: Vec<([f64; 2], f64)> = demand_raw.iter().map(|(_, c, v)| (*c, *v)).collect();
         let s: Vec<([f64; 2], f64)> = supply_raw.iter().map(|(_, c, v)| (*c, *v)).collect();
@@ -701,7 +824,10 @@ fn cmd_access(
     let scores = two_sfca_decay(&g, &demand, &supply, minutes * 60.0, decay);
     println!("id,lon,lat,access");
     for s in &scores {
-        println!("{},{:.6},{:.6},{:.6e}", s.id, s.coord[0], s.coord[1], s.access);
+        println!(
+            "{},{:.6},{:.6},{:.6e}",
+            s.id, s.coord[0], s.coord[1], s.access
+        );
     }
     Ok(())
 }
@@ -785,7 +911,10 @@ fn read_places(path: &PathBuf) -> Result<Vec<(String, [f64; 2], f64)>> {
             _ if i == 0 => continue, // header row
             _ => bail!("{}:{}: lon/lat not numeric", path.display(), i + 1),
         };
-        let value = f.get(3).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(1.0);
+        let value = f
+            .get(3)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(1.0);
         out.push((f[0].trim().to_string(), [lon, lat], value));
     }
     if out.is_empty() {

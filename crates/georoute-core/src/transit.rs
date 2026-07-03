@@ -42,16 +42,28 @@ enum Ptr {
     /// An access/source stop (reached by walking from the origin).
     Source,
     /// Boarded a trip at `board` departing `depart`, alighting here at `arrive`.
-    Ride { board: u32, depart: i32, arrive: i32 },
+    Ride {
+        board: u32,
+        depart: i32,
+        arrive: i32,
+    },
     /// Walked here from another stop in `walk_s` seconds.
-    Transfer { from: u32, walk_s: i32 },
+    Transfer {
+        from: u32,
+        walk_s: i32,
+    },
 }
 
 /// One leg of a reconstructed transit itinerary (between stops).
 #[derive(Debug, Clone, Copy)]
 pub enum StopLeg {
     /// A ride from `board` to `alight`, departing/arriving at the given seconds.
-    Ride { board: u32, alight: u32, depart_s: i32, arrive_s: i32 },
+    Ride {
+        board: u32,
+        alight: u32,
+        depart_s: i32,
+        arrive_s: i32,
+    },
     /// A foot transfer between two stops.
     Transfer { from: u32, to: u32, walk_s: i32 },
 }
@@ -80,12 +92,25 @@ impl Journey {
             match self.ptr[cur as usize] {
                 Ptr::Source => break,
                 Ptr::None => return None,
-                Ptr::Ride { board, depart, arrive } => {
-                    legs.push(StopLeg::Ride { board, alight: cur, depart_s: depart, arrive_s: arrive });
+                Ptr::Ride {
+                    board,
+                    depart,
+                    arrive,
+                } => {
+                    legs.push(StopLeg::Ride {
+                        board,
+                        alight: cur,
+                        depart_s: depart,
+                        arrive_s: arrive,
+                    });
                     cur = board;
                 }
                 Ptr::Transfer { from, walk_s } => {
-                    legs.push(StopLeg::Transfer { from, to: cur, walk_s });
+                    legs.push(StopLeg::Transfer {
+                        from,
+                        to: cur,
+                        walk_s,
+                    });
                     cur = from;
                 }
             }
@@ -281,7 +306,10 @@ impl Timetable {
                     continue;
                 }
                 for &(r, pos) in &self.stop_routes[s as usize] {
-                    queue.entry(r).and_modify(|p| *p = (*p).min(pos)).or_insert(pos);
+                    queue
+                        .entry(r)
+                        .and_modify(|p| *p = (*p).min(pos))
+                        .or_insert(pos);
                 }
                 marked[s as usize] = false;
             }
@@ -368,19 +396,34 @@ impl Timetable {
             let n_stops = seq.len();
             let mut events = Vec::with_capacity(trips.len() * n_stops);
             for t in &trips {
-                events.extend(
-                    t.iter().map(|&(arr, dep)| StopEvent { arr, dep, no_pickup: false, no_dropoff: false }),
-                );
+                events.extend(t.iter().map(|&(arr, dep)| StopEvent {
+                    arr,
+                    dep,
+                    no_pickup: false,
+                    no_dropoff: false,
+                }));
             }
             let r = routes.len() as u32;
             for (pos, &s) in seq.iter().enumerate() {
                 stop_routes[s as usize].push((r, pos as u32));
             }
             let trip_ids = vec![String::new(); trips.len()];
-            routes.push(Route { stops: seq, n_stops, events, trip_ids, skip: Vec::new() });
+            routes.push(Route {
+                stops: seq,
+                n_stops,
+                events,
+                trip_ids,
+                skip: Vec::new(),
+            });
         }
         let transfers = build_transfers(&stops, transfer_radius_m);
-        Timetable { stops, stop_index, routes, stop_routes, transfers }
+        Timetable {
+            stops,
+            stop_index,
+            routes,
+            stop_routes,
+            transfers,
+        }
     }
 
     /// Build a timetable from a GTFS directory, keeping only trips active on
@@ -431,14 +474,26 @@ impl Timetable {
                 for (pos, &s) in seq.iter().enumerate() {
                     stop_routes[s as usize].push((r, pos as u32));
                 }
-                routes.push(Route { stops: seq.clone(), n_stops, events, trip_ids, skip: Vec::new() });
+                routes.push(Route {
+                    stops: seq.clone(),
+                    n_stops,
+                    events,
+                    trip_ids,
+                    skip: Vec::new(),
+                });
             }
         }
 
         let mut transfers = build_transfers(&stops, transfer_radius_m);
         merge_gtfs_transfers(&mut transfers, &read_gtfs_transfers(dir, &stop_index)?);
 
-        Ok(Timetable { stops, stop_index, routes, stop_routes, transfers })
+        Ok(Timetable {
+            stops,
+            stop_index,
+            routes,
+            stop_routes,
+            transfers,
+        })
     }
 
     /// Apply a GTFS-Realtime `FeedMessage` (raw protobuf bytes) to this
@@ -465,7 +520,9 @@ impl Timetable {
         let mut applied = 0;
         let mut dirty: std::collections::HashSet<usize> = Default::default();
         for up in &updates {
-            let Some(&(ri, ti)) = loc.get(&up.trip_id) else { continue };
+            let Some(&(ri, ti)) = loc.get(&up.trip_id) else {
+                continue;
+            };
             applied += 1;
             dirty.insert(ri);
             let n_stops = self.routes[ri].n_stops;
@@ -601,7 +658,10 @@ fn split_overtaking_groups<T>(trip_list: &[(T, Vec<StopEvent>)]) -> Vec<std::ops
     for i in 1..trip_list.len() {
         let prev = &trip_list[i - 1].1;
         let cur = &trip_list[i].1;
-        let overtakes = prev.iter().zip(cur).any(|(p, c)| c.arr < p.arr || c.dep < p.dep);
+        let overtakes = prev
+            .iter()
+            .zip(cur)
+            .any(|(p, c)| c.arr < p.arr || c.dep < p.dep);
         if overtakes {
             groups.push(start..i);
             start = i;
@@ -651,7 +711,11 @@ fn open(
 }
 
 fn read_stops(dir: &Path) -> Result<Vec<Stop>, GtfsError> {
-    let (mut rdr, ix) = open(dir, "stops.txt", &["stop_id", "stop_name", "stop_lat", "stop_lon"])?;
+    let (mut rdr, ix) = open(
+        dir,
+        "stops.txt",
+        &["stop_id", "stop_name", "stop_lat", "stop_lon"],
+    )?;
     let mut stops = Vec::new();
     for rec in rdr.records() {
         let rec = rec.map_err(|e| GtfsError::Csv("stops.txt".into(), e))?;
@@ -696,12 +760,25 @@ fn read_stop_times(
     let (mut rdr, ix) = open(
         dir,
         "stop_times.txt",
-        &["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"],
+        &[
+            "trip_id",
+            "arrival_time",
+            "departure_time",
+            "stop_id",
+            "stop_sequence",
+        ],
     )?;
     // pickup_type/drop_off_type are optional columns per the GTFS spec — look
     // them up without requiring them (unlike `open`'s mandatory `cols`).
-    let headers = rdr.headers().map_err(|e| GtfsError::Csv("stop_times.txt".into(), e))?.clone();
-    let find = |name: &str| headers.iter().position(|h| h.trim_start_matches('\u{feff}').trim() == name);
+    let headers = rdr
+        .headers()
+        .map_err(|e| GtfsError::Csv("stop_times.txt".into(), e))?
+        .clone();
+    let find = |name: &str| {
+        headers
+            .iter()
+            .position(|h| h.trim_start_matches('\u{feff}').trim() == name)
+    };
     let pickup_ix = find("pickup_type");
     let dropoff_ix = find("drop_off_type");
 
@@ -710,7 +787,10 @@ fn read_stop_times(
     for rec in rdr.records() {
         let rec = rec.map_err(|e| GtfsError::Csv("stop_times.txt".into(), e))?;
         let trip = rec.get(ix[0]).unwrap_or("");
-        let active_here = trip_service.get(trip).map(|s| active.contains(s)).unwrap_or(false);
+        let active_here = trip_service
+            .get(trip)
+            .map(|s| active.contains(s))
+            .unwrap_or(false);
         if !active_here {
             continue;
         }
@@ -723,13 +803,27 @@ fn read_stop_times(
         let Some(&stop) = rec.get(ix[3]).and_then(|s| stop_index.get(s)) else {
             continue;
         };
-        let seq: i32 = rec.get(ix[4]).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        let no_pickup = pickup_ix.and_then(|i| rec.get(i)).map(|v| v.trim() == "1").unwrap_or(false);
-        let no_dropoff = dropoff_ix.and_then(|i| rec.get(i)).map(|v| v.trim() == "1").unwrap_or(false);
+        let seq: i32 = rec
+            .get(ix[4])
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let no_pickup = pickup_ix
+            .and_then(|i| rec.get(i))
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
+        let no_dropoff = dropoff_ix
+            .and_then(|i| rec.get(i))
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
         by_trip.entry(trip.to_string()).or_default().push((
             seq,
             stop,
-            StopEvent { arr, dep, no_pickup, no_dropoff },
+            StopEvent {
+                arr,
+                dep,
+                no_pickup,
+                no_dropoff,
+            },
         ));
     }
 
@@ -754,8 +848,14 @@ fn read_stop_times(
                     let mut n = 0u32;
                     while departure < end {
                         let offset = departure - t0;
-                        let events =
-                            template.iter().map(|e| StopEvent { arr: e.arr + offset, dep: e.dep + offset, ..*e }).collect();
+                        let events = template
+                            .iter()
+                            .map(|e| StopEvent {
+                                arr: e.arr + offset,
+                                dep: e.dep + offset,
+                                ..*e
+                            })
+                            .collect();
                         out.push((format!("{trip}#{n}"), stops.clone(), events));
                         departure += headway;
                         n += 1;
@@ -776,9 +876,11 @@ type FrequencyBlocks = HashMap<String, Vec<(i32, i32, i32)>>;
 /// schedule-based) and yields no frequency-based trips, not an error.
 fn read_frequencies(dir: &Path) -> Result<FrequencyBlocks, GtfsError> {
     let mut out: FrequencyBlocks = HashMap::new();
-    let Ok((mut rdr, ix)) =
-        open(dir, "frequencies.txt", &["trip_id", "start_time", "end_time", "headway_secs"])
-    else {
+    let Ok((mut rdr, ix)) = open(
+        dir,
+        "frequencies.txt",
+        &["trip_id", "start_time", "end_time", "headway_secs"],
+    ) else {
         return Ok(out);
     };
     for rec in rdr.records() {
@@ -792,7 +894,9 @@ fn read_frequencies(dir: &Path) -> Result<FrequencyBlocks, GtfsError> {
             continue;
         };
         if headway > 0 && end > start {
-            out.entry(trip.to_string()).or_default().push((start, end, headway));
+            out.entry(trip.to_string())
+                .or_default()
+                .push((start, end, headway));
         }
     }
     Ok(out)
@@ -804,15 +908,25 @@ type GtfsTransfers = Vec<(u32, u32, i32, Option<i32>)>;
 /// `(from_stop, to_stop, transfer_type, min_transfer_time)` rows from the
 /// optional `transfers.txt`. A missing file leaves the radius-generated
 /// transfers untouched.
-fn read_gtfs_transfers(dir: &Path, stop_index: &HashMap<String, u32>) -> Result<GtfsTransfers, GtfsError> {
+fn read_gtfs_transfers(
+    dir: &Path,
+    stop_index: &HashMap<String, u32>,
+) -> Result<GtfsTransfers, GtfsError> {
     let mut out = Vec::new();
-    let Ok((mut rdr, ix)) = open(dir, "transfers.txt", &["from_stop_id", "to_stop_id", "transfer_type"])
-    else {
+    let Ok((mut rdr, ix)) = open(
+        dir,
+        "transfers.txt",
+        &["from_stop_id", "to_stop_id", "transfer_type"],
+    ) else {
         return Ok(out);
     };
-    let headers = rdr.headers().map_err(|e| GtfsError::Csv("transfers.txt".into(), e))?.clone();
-    let min_ix =
-        headers.iter().position(|h| h.trim_start_matches('\u{feff}').trim() == "min_transfer_time");
+    let headers = rdr
+        .headers()
+        .map_err(|e| GtfsError::Csv("transfers.txt".into(), e))?
+        .clone();
+    let min_ix = headers
+        .iter()
+        .position(|h| h.trim_start_matches('\u{feff}').trim() == "min_transfer_time");
     for rec in rdr.records() {
         let rec = rec.map_err(|e| GtfsError::Csv("transfers.txt".into(), e))?;
         let (Some(&from), Some(&to)) = (
@@ -821,8 +935,13 @@ fn read_gtfs_transfers(dir: &Path, stop_index: &HashMap<String, u32>) -> Result<
         ) else {
             continue;
         };
-        let transfer_type: i32 = rec.get(ix[2]).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        let min_time = min_ix.and_then(|i| rec.get(i)).and_then(|v| v.trim().parse::<i32>().ok());
+        let transfer_type: i32 = rec
+            .get(ix[2])
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let min_time = min_ix
+            .and_then(|i| rec.get(i))
+            .and_then(|v| v.trim().parse::<i32>().ok());
         out.push((from, to, transfer_type, min_time));
     }
     Ok(out)
@@ -847,31 +966,54 @@ fn active_services(dir: &Path, date: i32) -> Result<std::collections::HashSet<St
     if let Ok((mut rdr, ix)) = open(
         dir,
         "calendar.txt",
-        &["service_id", "monday", "tuesday", "wednesday", "thursday", "friday",
-          "saturday", "sunday", "start_date", "end_date"],
+        &[
+            "service_id",
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+            "start_date",
+            "end_date",
+        ],
     ) {
         for rec in rdr.records() {
             let rec = rec.map_err(|e| GtfsError::Csv("calendar.txt".into(), e))?;
-            let start: i32 = rec.get(ix[8]).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-            let end: i32 = rec.get(ix[9]).and_then(|v| v.trim().parse().ok()).unwrap_or(99999999);
+            let start: i32 = rec
+                .get(ix[8])
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let end: i32 = rec
+                .get(ix[9])
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(99999999);
             if date < start || date > end {
                 continue;
             }
-            let runs = rec.get(ix[1 + weekday]).map(|v| v.trim() == "1").unwrap_or(false);
-            if runs
-                && let Some(s) = rec.get(ix[0]) {
-                    active.insert(s.to_string());
-                }
+            let runs = rec
+                .get(ix[1 + weekday])
+                .map(|v| v.trim() == "1")
+                .unwrap_or(false);
+            if runs && let Some(s) = rec.get(ix[0]) {
+                active.insert(s.to_string());
+            }
         }
     }
 
     // calendar_dates.txt exceptions (1 = added, 2 = removed).
-    if let Ok((mut rdr, ix)) =
-        open(dir, "calendar_dates.txt", &["service_id", "date", "exception_type"])
-    {
+    if let Ok((mut rdr, ix)) = open(
+        dir,
+        "calendar_dates.txt",
+        &["service_id", "date", "exception_type"],
+    ) {
         for rec in rdr.records() {
             let rec = rec.map_err(|e| GtfsError::Csv("calendar_dates.txt".into(), e))?;
-            let d: i32 = rec.get(ix[1]).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            let d: i32 = rec
+                .get(ix[1])
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
             if d != date {
                 continue;
             }
@@ -936,10 +1078,20 @@ mod tests {
     }
 
     fn ev(arr: i32, dep: i32) -> StopEvent {
-        StopEvent { arr, dep, no_pickup: false, no_dropoff: false }
+        StopEvent {
+            arr,
+            dep,
+            no_pickup: false,
+            no_dropoff: false,
+        }
     }
     fn stop(id: &str, lon: f64, lat: f64) -> Stop {
-        Stop { id: id.into(), name: id.into(), lon, lat }
+        Stop {
+            id: id.into(),
+            name: id.into(),
+            lon,
+            lat,
+        }
     }
 
     /// Hand-built timetable, bypassing CSV parsing.
@@ -961,18 +1113,37 @@ mod tests {
                 stop_routes[s as usize].push((r, pos as u32));
             }
             let trip_ids = vec![String::new(); trips.len()];
-            routes.push(Route { stops: seq, n_stops, events, trip_ids, skip: Vec::new() });
+            routes.push(Route {
+                stops: seq,
+                n_stops,
+                events,
+                trip_ids,
+                skip: Vec::new(),
+            });
         }
         let transfers = build_transfers(&stops, 300.0);
-        Timetable { stops, stop_index, routes, stop_routes, transfers }
+        Timetable {
+            stops,
+            stop_index,
+            routes,
+            stop_routes,
+            transfers,
+        }
     }
 
     #[test]
     fn direct_trip_earliest_arrival() {
         // A→B→C, one trip dep A 08:00, B 08:10, C 08:20.
-        let stops = vec![stop("A", 0.0, 0.0), stop("B", 1.0, 0.0), stop("C", 2.0, 0.0)];
+        let stops = vec![
+            stop("A", 0.0, 0.0),
+            stop("B", 1.0, 0.0),
+            stop("C", 2.0, 0.0),
+        ];
         let tt = make(
-            vec![(vec![0, 1, 2], vec![vec![ev(28800, 28800), ev(29400, 29400), ev(30000, 30000)]])],
+            vec![(
+                vec![0, 1, 2],
+                vec![vec![ev(28800, 28800), ev(29400, 29400), ev(30000, 30000)]],
+            )],
             stops,
         );
         let arr = tt.raptor(&[(0, 28800)], 4, INF);
@@ -988,7 +1159,10 @@ mod tests {
         let tt = make(
             vec![(
                 vec![0, 1],
-                vec![vec![ev(28800, 28800), ev(29400, 29400)], vec![ev(30600, 30600), ev(31200, 31200)]],
+                vec![
+                    vec![ev(28800, 28800), ev(29400, 29400)],
+                    vec![ev(30600, 30600), ev(31200, 31200)],
+                ],
             )],
             stops,
         );
@@ -999,7 +1173,11 @@ mod tests {
     #[test]
     fn transfer_needs_a_second_round() {
         // Route1 A→B arr 08:10; Route2 B→C dep 08:15 arr 08:25. C needs 2 trips.
-        let stops = vec![stop("A", 0.0, 0.0), stop("B", 1.0, 0.0), stop("C", 2.0, 0.0)];
+        let stops = vec![
+            stop("A", 0.0, 0.0),
+            stop("B", 1.0, 0.0),
+            stop("C", 2.0, 0.0),
+        ];
         let tt = make(
             vec![
                 (vec![0, 1], vec![vec![ev(28800, 28800), ev(29400, 29400)]]),
@@ -1017,9 +1195,16 @@ mod tests {
     #[test]
     fn realtime_delay_shifts_arrival() {
         // A→B→C one trip; tag it "T1" so a real-time delay can target it.
-        let stops = vec![stop("A", 0.0, 0.0), stop("B", 1.0, 0.0), stop("C", 2.0, 0.0)];
+        let stops = vec![
+            stop("A", 0.0, 0.0),
+            stop("B", 1.0, 0.0),
+            stop("C", 2.0, 0.0),
+        ];
         let mut tt = make(
-            vec![(vec![0, 1, 2], vec![vec![ev(28800, 28800), ev(29400, 29400), ev(30000, 30000)]])],
+            vec![(
+                vec![0, 1, 2],
+                vec![vec![ev(28800, 28800), ev(29400, 29400), ev(30000, 30000)]],
+            )],
             stops,
         );
         tt.routes[0].trip_ids[0] = "T1".into();
@@ -1058,7 +1243,11 @@ mod tests {
     fn realtime_skipped_stop_cannot_be_boarded_or_alighted() {
         // Route1 A->B arr 08:10; Route2 B->C dep 08:15 arr 08:25 (as in
         // transfer_needs_a_second_round). Tag the first trip "T1".
-        let stops = vec![stop("A", 0.0, 0.0), stop("B", 1.0, 0.0), stop("C", 2.0, 0.0)];
+        let stops = vec![
+            stop("A", 0.0, 0.0),
+            stop("B", 1.0, 0.0),
+            stop("C", 2.0, 0.0),
+        ];
         let mut tt = make(
             vec![
                 (vec![0, 1], vec![vec![ev(28800, 28800), ev(29400, 29400)]]),
@@ -1094,7 +1283,10 @@ mod tests {
         // B can no longer be alighted from T1, so C becomes unreachable via
         // this (only) connection.
         let arr = tt.raptor(&[(0, 28800)], 2, INF);
-        assert_eq!(arr[1], INF, "B should not be reachable once its stop is skipped");
+        assert_eq!(
+            arr[1], INF,
+            "B should not be reachable once its stop is skipped"
+        );
         assert_eq!(arr[2], INF, "C depends on alighting T1 at B");
     }
 
@@ -1114,7 +1306,8 @@ mod tests {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("georoute-test-gtfs-{}-{n}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("georoute-test-gtfs-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (name, content) in files {
             std::fs::write(dir.join(name), content).unwrap();
@@ -1129,11 +1322,17 @@ S1,1,1,1,1,1,1,1,20260101,20261231
 
     #[test]
     fn split_overtaking_groups_splits_only_where_order_actually_breaks() {
-        let monotonic = vec![((), vec![ev(0, 0), ev(10, 10)]), ((), vec![ev(20, 20), ev(30, 30)])];
+        let monotonic = vec![
+            ((), vec![ev(0, 0), ev(10, 10)]),
+            ((), vec![ev(20, 20), ev(30, 30)]),
+        ];
         assert_eq!(split_overtaking_groups(&monotonic), vec![0..2]);
 
         // Second trip departs later but arrives *earlier* at the 2nd stop.
-        let overtaking = vec![((), vec![ev(0, 0), ev(30, 30)]), ((), vec![ev(5, 5), ev(20, 20)])];
+        let overtaking = vec![
+            ((), vec![ev(0, 0), ev(30, 30)]),
+            ((), vec![ev(5, 5), ev(20, 20)]),
+        ];
         assert_eq!(split_overtaking_groups(&overtaking), vec![0..1, 1..2]);
     }
 
@@ -1146,7 +1345,10 @@ S1,1,1,1,1,1,1,1,20260101,20261231
         // A (the earliest departure), never considering that waiting 5 more
         // minutes for T2 reaches C 11 minutes sooner.
         let dir = write_gtfs(&[
-            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nA,A,0.0,0.0\nB,B,0.0,0.005\nC,C,0.0,0.01\n"),
+            (
+                "stops.txt",
+                "stop_id,stop_name,stop_lat,stop_lon\nA,A,0.0,0.0\nB,B,0.0,0.005\nC,C,0.0,0.01\n",
+            ),
             ("trips.txt", "trip_id,service_id\nT1,S1\nT2,S1\n"),
             ("calendar.txt", CALENDAR_ALWAYS),
             (
@@ -1158,12 +1360,20 @@ S1,1,1,1,1,1,1,1,20260101,20261231
         ]);
 
         let tt = Timetable::from_gtfs(&dir, 20260629, 50.0).unwrap();
-        assert_eq!(tt.num_routes(), 2, "the overtake must force two separate routes");
+        assert_eq!(
+            tt.num_routes(),
+            2,
+            "the overtake must force two separate routes"
+        );
 
         let a = tt.stop_by_id("A").unwrap();
         let c = tt.stop_by_id("C").unwrap();
         let arr = tt.raptor(&[(a, 8 * 3600)], 1, INF);
-        assert_eq!(arr[c as usize], 8 * 3600 + 19 * 60, "express T2 (08:19) must win, not local T1 (08:30)");
+        assert_eq!(
+            arr[c as usize],
+            8 * 3600 + 19 * 60,
+            "express T2 (08:19) must win, not local T1 (08:30)"
+        );
     }
 
     #[test]
@@ -1172,7 +1382,10 @@ S1,1,1,1,1,1,1,1,20260101,20261231
         // every 10 minutes from 08:00 to 08:30. Without expanding
         // frequencies.txt, this feed would contribute zero actual trips.
         let dir = write_gtfs(&[
-            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nA,A,0.0,0.0\nB,B,0.0,0.005\n"),
+            (
+                "stops.txt",
+                "stop_id,stop_name,stop_lat,stop_lon\nA,A,0.0,0.0\nB,B,0.0,0.005\n",
+            ),
             ("trips.txt", "trip_id,service_id\nF1,S1\n"),
             ("calendar.txt", CALENDAR_ALWAYS),
             (
@@ -1187,7 +1400,11 @@ S1,1,1,1,1,1,1,1,20260101,20261231
         ]);
 
         let tt = Timetable::from_gtfs(&dir, 20260629, 50.0).unwrap();
-        assert_eq!(tt.num_trips(), 3, "08:00, 08:10, 08:20 — three departures in [08:00,08:30) at a 600s headway");
+        assert_eq!(
+            tt.num_trips(),
+            3,
+            "08:00, 08:10, 08:20 — three departures in [08:00,08:30) at a 600s headway"
+        );
 
         let a = tt.stop_by_id("A").unwrap();
         let b = tt.stop_by_id("B").unwrap();
@@ -1202,7 +1419,10 @@ S1,1,1,1,1,1,1,1,20260101,20261231
         // A -> B -> C. drop_off_type=1 at B (can't alight there); pickup_type
         // =1 at B too (can't board there either) on the SAME trip.
         let dir = write_gtfs(&[
-            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nA,A,0.0,0.0\nB,B,0.0,0.005\nC,C,0.0,0.01\n"),
+            (
+                "stops.txt",
+                "stop_id,stop_name,stop_lat,stop_lon\nA,A,0.0,0.0\nB,B,0.0,0.005\nC,C,0.0,0.01\n",
+            ),
             ("trips.txt", "trip_id,service_id\nT1,S1\n"),
             ("calendar.txt", CALENDAR_ALWAYS),
             (
@@ -1222,13 +1442,23 @@ S1,1,1,1,1,1,1,1,20260101,20261231
         // Riding through from A: B is unreachable (can't be alighted), but
         // riding past it to C (where drop-off is allowed) still works.
         let arr = tt.raptor(&[(a, 8 * 3600)], 1, INF);
-        assert_eq!(arr[b as usize], INF, "drop_off_type=1 at B must forbid alighting there");
-        assert_eq!(arr[c as usize], 8 * 3600 + 20 * 60, "riding past the no-drop-off stop must still work");
+        assert_eq!(
+            arr[b as usize], INF,
+            "drop_off_type=1 at B must forbid alighting there"
+        );
+        assert_eq!(
+            arr[c as usize],
+            8 * 3600 + 20 * 60,
+            "riding past the no-drop-off stop must still work"
+        );
 
         // A rider who only reaches B by some other means (simulated by
         // seeding the search there directly) cannot board T1 at B either.
         let arr_from_b = tt.raptor(&[(b, 8 * 3600 + 5 * 60)], 1, INF);
-        assert_eq!(arr_from_b[c as usize], INF, "pickup_type=1 at B must forbid boarding there");
+        assert_eq!(
+            arr_from_b[c as usize], INF,
+            "pickup_type=1 at B must forbid boarding there"
+        );
     }
 
     #[test]
@@ -1243,7 +1473,10 @@ S1,1,1,1,1,1,1,1,20260101,20261231
             ),
             ("trips.txt", "trip_id,service_id\n"),
             ("calendar.txt", CALENDAR_ALWAYS),
-            ("stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"),
+            (
+                "stop_times.txt",
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n",
+            ),
             (
                 "transfers.txt",
                 "from_stop_id,to_stop_id,transfer_type,min_transfer_time\nA,B,2,5\nB,C,3,\n",
@@ -1256,7 +1489,14 @@ S1,1,1,1,1,1,1,1,20260101,20261231
         let c = tt.stop_by_id("C").unwrap();
 
         let a_to_b = tt.transfers[a].iter().find(|&&(t, _)| t == b);
-        assert_eq!(a_to_b.map(|&(_, w)| w), Some(5), "transfer_type=2 must override with min_transfer_time");
-        assert!(tt.transfers[b as usize].iter().all(|&(t, _)| t != c), "transfer_type=3 must forbid B->C");
+        assert_eq!(
+            a_to_b.map(|&(_, w)| w),
+            Some(5),
+            "transfer_type=2 must override with min_transfer_time"
+        );
+        assert!(
+            tt.transfers[b as usize].iter().all(|&(t, _)| t != c),
+            "transfer_type=3 must forbid B->C"
+        );
     }
 }

@@ -32,7 +32,12 @@ pub fn snap_places(
     for (id, coord, value) in places {
         match g.nearest_node(coord) {
             Some((node, d)) if d <= max_snap_m => {
-                snapped.push(Place { id, coord, value, node });
+                snapped.push(Place {
+                    id,
+                    coord,
+                    value,
+                    node,
+                });
             }
             Some((_, d)) => dropped.push((id, d)),
             None => dropped.push((id, f64::INFINITY)),
@@ -56,7 +61,12 @@ pub fn snap_places_indexed(
             Some(s) if s.dist_m <= max_snap_m => {
                 let seg = idx.segment(s.seg);
                 let node = if s.t <= 0.5 { seg.u } else { seg.v };
-                snapped.push(Place { id, coord, value, node });
+                snapped.push(Place {
+                    id,
+                    coord,
+                    value,
+                    node,
+                });
             }
             Some(s) => dropped.push((id, s.dist_m)),
             None => dropped.push((id, f64::INFINITY)),
@@ -98,7 +108,12 @@ pub struct AccessScore {
 ///
 /// Uses a binary (step) catchment. For distance-decay weighting (E2SFCA) see
 /// [`two_sfca_decay`].
-pub fn two_sfca(g: &Graph, demand: &[Place], supply: &[Place], catchment_s: f64) -> Vec<AccessScore> {
+pub fn two_sfca(
+    g: &Graph,
+    demand: &[Place],
+    supply: &[Place],
+    catchment_s: f64,
+) -> Vec<AccessScore> {
     two_sfca_decay(g, demand, supply, catchment_s, Decay::Step)
 }
 
@@ -156,7 +171,11 @@ pub fn two_sfca_decay(
                 .zip(&within)
                 .map(|(d, &t)| d.value * decay.weight(t, catchment_s))
                 .sum();
-            let ratio = if pop_sum > 0.0 { s.value / pop_sum } else { 0.0 };
+            let ratio = if pop_sum > 0.0 {
+                s.value / pop_sum
+            } else {
+                0.0
+            };
             (ratio, within)
         })
         .collect();
@@ -170,7 +189,11 @@ pub fn two_sfca_decay(
                 .iter()
                 .map(|(ratio, within)| ratio * decay.weight(within[i], catchment_s))
                 .sum();
-            AccessScore { id: d.id.clone(), coord: d.coord, access }
+            AccessScore {
+                id: d.id.clone(),
+                coord: d.coord,
+                access,
+            }
         })
         .collect()
 }
@@ -181,7 +204,12 @@ mod tests {
     use crate::graph::tests::square_graph;
 
     fn place(id: &str, node: u32, coord: [f64; 2], value: f64) -> Place {
-        Place { id: id.into(), coord, value, node }
+        Place {
+            id: id.into(),
+            coord,
+            value,
+            node,
+        }
     }
 
     #[test]
@@ -202,7 +230,10 @@ mod tests {
     #[test]
     fn decay_weights_are_well_behaved() {
         for d in [Decay::Step, Decay::Gaussian, Decay::Linear] {
-            assert!((d.weight(0.0, 100.0) - 1.0).abs() < 1e-9, "W(0) should be 1");
+            assert!(
+                (d.weight(0.0, 100.0) - 1.0).abs() < 1e-9,
+                "W(0) should be 1"
+            );
             assert_eq!(d.weight(150.0, 100.0), 0.0, "outside catchment ⇒ 0");
         }
         // Gaussian and linear decay strictly between the endpoints.
@@ -217,8 +248,10 @@ mod tests {
         let g = square_graph();
         // Hospital at node 0; demand at node 0 (t=0) and node 1 (t=1).
         let supply = vec![place("h", 0, g.coord(0), 100.0)];
-        let demand =
-            vec![place("near", 0, g.coord(0), 10.0), place("far", 1, g.coord(1), 10.0)];
+        let demand = vec![
+            place("near", 0, g.coord(0), 10.0),
+            place("far", 1, g.coord(1), 10.0),
+        ];
         // Step: both within 2s ⇒ pop_sum 20, ratio 5, both get 5.
         let step = two_sfca_decay(&g, &demand, &supply, 2.0, Decay::Step);
         assert!((step[0].access - 5.0).abs() < 1e-9);
