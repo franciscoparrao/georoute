@@ -11,7 +11,7 @@
 //!
 //! ```no_run
 //! use georoute_core::{osm, profile::Profile, algo};
-//! let g = osm::graph_from_pbf("santiago.osm.pbf", &Profile::car()).unwrap();
+//! let (g, _stats) = osm::graph_from_pbf("santiago.osm.pbf", &Profile::car()).unwrap();
 //! let from = g.nearest_node([-70.65, -33.44]).unwrap().0;
 //! let to = g.nearest_node([-70.60, -33.40]).unwrap().0;
 //! let path = algo::astar_path(&g, from, to).unwrap();

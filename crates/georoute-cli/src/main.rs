@@ -302,8 +302,23 @@ fn cmd_build(input: PathBuf, profile: &str, output: PathBuf) -> Result<()> {
         input.display(),
         profile.name
     );
-    let g = georoute_core::osm::graph_from_pbf(&input, &profile)
+    let (g, stats) = georoute_core::osm::graph_from_pbf(&input, &profile)
         .with_context(|| format!("building graph from {}", input.display()))?;
+    if stats.disconnected_nodes_discarded > 0 {
+        eprintln!(
+            "  {} node(s) outside the giant connected component discarded ({} kept)",
+            stats.disconnected_nodes_discarded,
+            g.num_nodes()
+        );
+    }
+    if stats.restrictions_total > 0 {
+        eprintln!(
+            "  {} turn restrictions ({} of {} relations resolved)",
+            g.restrictions().len(),
+            stats.restrictions_resolved,
+            stats.restrictions_total
+        );
+    }
     eprintln!("  {} nodes, {} edges", g.num_nodes(), g.num_edges());
     let bytes = g.to_bytes().map_err(|e| anyhow!("serialize graph: {e}"))?;
     fs::write(&output, &bytes).with_context(|| format!("writing {}", output.display()))?;

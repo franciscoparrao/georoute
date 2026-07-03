@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .expect("usage: santiago_access <area.osm.pbf>");
 
-    let g = osm::graph_from_pbf(&path, &Profile::car())?;
+    let (g, _stats) = osm::graph_from_pbf(&path, &Profile::car())?;
     println!("Graph: {} nodes, {} edges", g.num_nodes(), g.num_edges());
 
     // Reference points: node 0 and the farthest node *reachable* from it, so

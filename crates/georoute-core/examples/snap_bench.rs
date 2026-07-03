@@ -3,7 +3,7 @@ use georoute_core::{Profile, index::SpatialIndex, osm};
 use std::time::Instant;
 fn main() {
     let path = std::env::args().nth(1).expect("usage: snap_bench <pbf>");
-    let g = osm::graph_from_pbf(&path, &Profile::car()).unwrap();
+    let (g, _stats) = osm::graph_from_pbf(&path, &Profile::car()).unwrap();
     println!("Graph: {} nodes", g.num_nodes());
     // deterministic pseudo-random points in the graph bbox
     let (mut lo, mut la, mut hi, mut ha) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);

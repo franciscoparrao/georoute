@@ -36,6 +36,25 @@ pub enum OsmError {
     Empty(String),
 }
 
+/// Diagnostics from [`graph_from_pbf`], returned alongside the graph instead
+/// of printed to stderr — a library with PyO3/WASM bindings in its future
+/// shouldn't assume a console exists (WASM has none at all). Callers that
+/// want the old CLI-style summary just print this themselves.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BuildStats {
+    /// Nodes, and edges touching them, dropped because they fell outside the
+    /// graph's giant strongly connected component (see `keep_giant_component`).
+    pub disconnected_nodes_discarded: usize,
+    /// `type=restriction` relations successfully resolved onto dense node/way
+    /// ids and kept.
+    pub restrictions_resolved: usize,
+    /// Total `type=restriction` relations parsed, resolved or not (a `to`/
+    /// `from` way outside the profile's routable set, a via-node clipped
+    /// from the extract, or one that fell outside the giant component all
+    /// count here but not in `restrictions_resolved`).
+    pub restrictions_total: usize,
+}
+
 /// A routable way retained from pass 1.
 struct WaySkeleton {
     refs: Vec<i64>,
@@ -57,7 +76,10 @@ struct RawRestriction {
 }
 
 /// Build a [`Graph`] from a PBF file for the given routing profile.
-pub fn graph_from_pbf<P: AsRef<Path>>(path: P, profile: &Profile) -> Result<Graph, OsmError> {
+pub fn graph_from_pbf<P: AsRef<Path>>(
+    path: P,
+    profile: &Profile,
+) -> Result<(Graph, BuildStats), OsmError> {
     let path = path.as_ref();
 
     // --- Pass 1: routable ways, needed nodes, way-id interning, relations ---
@@ -235,13 +257,7 @@ pub fn graph_from_pbf<P: AsRef<Path>>(path: P, profile: &Profile) -> Result<Grap
     // side loop lets you drive in but never back out.
     let before = coords.len();
     let component_of = keep_giant_component(&mut coords, &mut osm_ids, &mut edges);
-    let discarded = before - coords.len();
-    if discarded > 0 {
-        eprintln!(
-            "  {discarded} node(s) outside the giant connected component discarded ({} kept)",
-            coords.len()
-        );
-    }
+    let disconnected_nodes_discarded = before - coords.len();
 
     // --- Resolve turn restrictions onto dense ids --------------------------
     let mut restrictions = TurnRestrictions::default();
@@ -265,22 +281,14 @@ pub fn graph_from_pbf<P: AsRef<Path>>(path: P, profile: &Profile) -> Result<Grap
         }
         resolved += 1;
     }
-    if parse_restrictions && !raw_restrictions.is_empty() {
-        eprintln!(
-            "  {} turn restrictions ({} of {} relations resolved)",
-            restrictions.len(),
-            resolved,
-            raw_restrictions.len()
-        );
-    }
 
-    Ok(Graph::from_edges_with(
-        coords,
-        osm_ids,
-        edges,
-        restrictions,
-        profile.name.clone(),
-    ))
+    let stats = BuildStats {
+        disconnected_nodes_discarded,
+        restrictions_resolved: resolved,
+        restrictions_total: raw_restrictions.len(),
+    };
+    let graph = Graph::from_edges_with(coords, osm_ids, edges, restrictions, profile.name.clone());
+    Ok((graph, stats))
 }
 
 /// Discard every node not in the graph's giant strongly connected component
@@ -625,6 +633,28 @@ fn barrier_blocks_by_default(barrier: &str, motorized: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// End-to-end `graph_from_pbf` over the repo's tiny real-world test
+    /// extract — the only integration test of the full build pipeline
+    /// (parsing, compaction, giant-component filtering) rather than its
+    /// individual helpers. Also pins `BuildStats` to the counts M12 used to
+    /// only print via `eprintln!`.
+    #[test]
+    fn build_stats_reports_giant_component_discards() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/sample.osm.pbf");
+        let (g, stats) = graph_from_pbf(path, &Profile::car()).unwrap();
+        assert_eq!(
+            g.num_nodes(),
+            32,
+            "sample.osm.pbf's giant component, after H2/H5"
+        );
+        assert_eq!(stats.disconnected_nodes_discarded, 20);
+        assert_eq!(
+            stats.restrictions_total, 0,
+            "this extract carries no turn restrictions"
+        );
+        assert_eq!(stats.restrictions_resolved, 0);
+    }
 
     #[test]
     fn maxspeed_parsing() {

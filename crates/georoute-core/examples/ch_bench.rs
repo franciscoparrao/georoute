@@ -18,7 +18,7 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000);
 
-    let g = osm::graph_from_pbf(&path, &Profile::car()).unwrap();
+    let (g, _stats) = osm::graph_from_pbf(&path, &Profile::car()).unwrap();
     let n = g.num_nodes();
     println!("Graph: {} nodes, {} edges", n, g.num_edges());
 
