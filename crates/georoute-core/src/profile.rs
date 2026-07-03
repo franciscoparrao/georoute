@@ -7,6 +7,9 @@ pub struct Profile {
     pub name: String,
     /// Whether `oneway` restrictions are honored (true for cars, false on foot).
     pub respect_oneway: bool,
+    /// Whether this profile is motorized traffic — decides which OSM access
+    /// tag hierarchy applies (`motor_vehicle`/`vehicle` vs `foot`).
+    pub motorized: bool,
     /// Speed in km/h per `highway` value. Absent value ⇒ not traversable.
     speeds: Vec<(&'static str, f64)>,
 }
@@ -36,6 +39,7 @@ impl Profile {
         Profile {
             name: "car".into(),
             respect_oneway: true,
+            motorized: true,
             speeds: vec![
                 ("motorway", 110.0),
                 ("motorway_link", 70.0),
@@ -63,6 +67,7 @@ impl Profile {
         Profile {
             name: "foot".into(),
             respect_oneway: false,
+            motorized: false,
             speeds: vec![
                 ("primary", walk),
                 ("primary_link", walk),

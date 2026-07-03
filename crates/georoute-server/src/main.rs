@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use georoute_core::accessibility::{od_matrix, snap_places_indexed, two_sfca};
-use georoute_core::algo::{Metric, route_snapped};
+use georoute_core::algo::{Metric, route_snapped, seeds_for, targets_for};
 use georoute_core::ch::{ChScratch, StoredCh};
 use georoute_core::index::SpatialIndex;
 use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
@@ -130,31 +130,49 @@ async fn route(
 ) -> Result<Response, ApiError> {
     let from = parse_coord(&q.from)?;
     let to = parse_coord(&q.to)?;
-    let o = st.idx.snap(from).ok_or_else(|| bad("origin is not near any road"))?;
-    let d = st.idx.snap(to).ok_or_else(|| bad("destination is not near any road"))?;
     let metric = parse_metric(q.metric.as_deref())?;
     let want_ch = q.ch.unwrap_or(false);
 
-    let ch = if want_ch { st.ch.as_ref() } else { None };
-    let path = match ch {
-        Some(StoredCh::Node(ch)) => {
-            let mut s = st.checkout();
-            let r = ch.query(&mut s, endpoint_node(&st.idx, &o), endpoint_node(&st.idx, &d));
-            st.checkin(s);
-            let (_, nodes) = r.ok_or_else(not_found)?;
-            path_from_nodes(&st.g, &o, &d, &nodes)
-        }
-        Some(StoredCh::Turn(t)) => {
-            let mut s = st.checkout();
-            let r = t.route(&st.g, &st.idx, &mut s, &o, &d);
-            st.checkin(s);
-            r.ok_or_else(not_found)?
-        }
-        None => {
-            let turns = st.g.has_restrictions();
-            route_snapped(&st.g, &st.idx, &o, &d, true, turns, metric).ok_or_else(not_found)?
-        }
-    };
+    // The search itself (Dijkstra/A*/CH query) is CPU-bound; run it off the
+    // async worker thread so one slow query can't stall every other request.
+    let st2 = st.clone();
+    let path = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let o = st2.idx.snap(from).ok_or_else(|| bad("origin is not near any road"))?;
+        let d = st2.idx.snap(to).ok_or_else(|| bad("destination is not near any road"))?;
+        let ch = if want_ch { st2.ch.as_ref() } else { None };
+        let path = match ch {
+            Some(StoredCh::Node(ch)) => {
+                // Seed both segment endpoints with their partial cost in,
+                // like `route_snapped`, instead of rounding to the single
+                // nearest vertex at zero cost.
+                let seeds = seeds_for(&st2.idx, &o);
+                let targets = targets_for(&st2.idx, &d);
+                let scalar =
+                    |&(n, t, l): &(u32, f64, f64)| (n, if ch.metric() == Metric::Distance { l } else { t });
+                let srcs: Vec<(u32, f64)> = seeds.iter().map(scalar).collect();
+                let dsts: Vec<(u32, f64)> = targets.iter().map(scalar).collect();
+                let mut s = st2.checkout();
+                let r = ch.query_multi(&mut s, &srcs, &dsts);
+                st2.checkin(s);
+                let (_, nodes) = r.ok_or_else(not_found)?;
+                path_from_nodes(&st2.g, &o, &d, &seeds, &targets, &nodes)
+            }
+            Some(StoredCh::Turn(t)) => {
+                let mut s = st2.checkout();
+                let r = t.route(&st2.g, &st2.idx, &mut s, &o, &d);
+                st2.checkin(s);
+                r.ok_or_else(not_found)?
+            }
+            None => {
+                let turns = st2.g.has_restrictions();
+                route_snapped(&st2.g, &st2.idx, &o, &d, true, turns, metric).ok_or_else(not_found)?
+            }
+        };
+        Ok(path)
+    })
+    .await
+    .map_err(task_panicked)??;
+
     Ok(geojson(path_to_geojson(&st.g, &path)))
 }
 
@@ -169,16 +187,29 @@ async fn isochrone(
     Query(q): Query<IsoQ>,
 ) -> Result<Response, ApiError> {
     let from = parse_coord(&q.from)?;
-    let o = st.idx.snap(from).ok_or_else(|| bad("origin is not near any road"))?;
-    let src = endpoint_node(&st.idx, &o);
     let cutoffs: Vec<f64> = q
         .minutes
         .split(',')
         .map(|m| m.trim().parse::<f64>().map(|v| v * 60.0))
         .collect::<Result<_, _>>()
         .map_err(|_| bad("invalid minutes list"))?;
-    let isos = isochrones(&st.g, src, &cutoffs);
-    Ok(geojson(isochrones_to_geojson(&isos)))
+    if cutoffs.iter().any(|c| !c.is_finite() || *c < 0.0) {
+        return Err(bad("minutes must be finite and non-negative"));
+    }
+
+    // The one-to-all search behind isochrones scans the whole reachable
+    // subgraph; keep it off the async worker thread.
+    let st2 = st.clone();
+    let body = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let o = st2.idx.snap(from).ok_or_else(|| bad("origin is not near any road"))?;
+        let src = endpoint_node(&st2.idx, &o);
+        let isos = isochrones(&st2.g, src, &cutoffs);
+        Ok(isochrones_to_geojson(&isos))
+    })
+    .await
+    .map_err(task_panicked)??;
+
+    Ok(geojson(body))
 }
 
 #[derive(Deserialize)]
@@ -197,16 +228,31 @@ async fn matrix(
     State(st): State<Arc<AppState>>,
     Json(req): Json<MatrixReq>,
 ) -> Result<Json<MatrixResp>, ApiError> {
-    let (origins, _) = snap_places_indexed(&st.idx, labeled(&req.origins), f64::INFINITY);
-    let (dests, _) = snap_places_indexed(&st.idx, labeled(&req.destinations), f64::INFINITY);
-    if origins.is_empty() || dests.is_empty() {
-        return Err(bad("origins and destinations must be non-empty"));
+    // Cost is dominated by one full-graph one-to-all search per origin
+    // (rayon-parallelized inside `od_matrix`, but still CPU-bound); cap the
+    // fan-out before doing any work.
+    if req.origins.len() > MAX_SEARCH_SOURCES {
+        return Err(bad(format!(
+            "too many origins ({}); max {MAX_SEARCH_SOURCES} per request",
+            req.origins.len()
+        )));
     }
-    let m = od_matrix(&st.g, &origins, &dests);
-    let minutes = m
-        .iter()
-        .map(|row| row.iter().map(|&s| s.is_finite().then_some(s / 60.0)).collect())
-        .collect();
+
+    let st2 = st.clone();
+    let minutes = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let (origins, _) = snap_places_indexed(&st2.idx, labeled(&req.origins), f64::INFINITY);
+        let (dests, _) = snap_places_indexed(&st2.idx, labeled(&req.destinations), f64::INFINITY);
+        if origins.is_empty() || dests.is_empty() {
+            return Err(bad("origins and destinations must be non-empty"));
+        }
+        let m = od_matrix(&st2.g, &origins, &dests);
+        Ok(m.iter()
+            .map(|row| row.iter().map(|&s| s.is_finite().then_some(s / 60.0)).collect())
+            .collect())
+    })
+    .await
+    .map_err(task_panicked)??;
+
     Ok(Json(MatrixResp { minutes }))
 }
 
@@ -235,12 +281,27 @@ async fn access(
     State(st): State<Arc<AppState>>,
     Json(req): Json<AccessReq>,
 ) -> Result<Json<Vec<AccessScoreJson>>, ApiError> {
-    let (demand, _) = snap_places_indexed(&st.idx, valued(&req.demand), req.max_snap);
-    let (supply, _) = snap_places_indexed(&st.idx, valued(&req.supply), req.max_snap);
-    if demand.is_empty() || supply.is_empty() {
-        return Err(bad("need at least one demand and one supply point after snapping"));
+    // 2SFCA runs one full-graph search per supply point; cap the fan-out
+    // before doing any work (see `MAX_SEARCH_SOURCES`).
+    if req.supply.len() > MAX_SEARCH_SOURCES {
+        return Err(bad(format!(
+            "too many supply points ({}); max {MAX_SEARCH_SOURCES} per request",
+            req.supply.len()
+        )));
     }
-    let scores = two_sfca(&st.g, &demand, &supply, req.minutes * 60.0);
+
+    let st2 = st.clone();
+    let scores = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let (demand, _) = snap_places_indexed(&st2.idx, valued(&req.demand), req.max_snap);
+        let (supply, _) = snap_places_indexed(&st2.idx, valued(&req.supply), req.max_snap);
+        if demand.is_empty() || supply.is_empty() {
+            return Err(bad("need at least one demand and one supply point after snapping"));
+        }
+        Ok(two_sfca(&st2.g, &demand, &supply, req.minutes * 60.0))
+    })
+    .await
+    .map_err(task_panicked)??;
+
     Ok(Json(
         scores
             .into_iter()
@@ -259,6 +320,21 @@ fn bad(msg: impl Into<String>) -> ApiError {
 fn not_found() -> ApiError {
     (StatusCode::NOT_FOUND, "no route found between the given points".into())
 }
+fn internal(msg: impl Into<String>) -> ApiError {
+    (StatusCode::INTERNAL_SERVER_ERROR, msg.into())
+}
+
+/// A blocking-task join failure only happens if the closure panicked; map it
+/// to a 500 instead of losing the panic message.
+fn task_panicked(_: tokio::task::JoinError) -> ApiError {
+    internal("internal error: computation task panicked")
+}
+
+/// `/matrix` and `/access` run one full-graph search per origin/supply point
+/// (parallelized with rayon, but still CPU-bound work run inside a
+/// [`tokio::task::spawn_blocking`]). Cap that fan-out so one oversized
+/// request can't tie up every worker thread for the whole process.
+const MAX_SEARCH_SOURCES: usize = 2_000;
 
 fn geojson(body: String) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
@@ -269,8 +345,14 @@ fn parse_coord(s: &str) -> Result<[f64; 2], ApiError> {
     if p.len() != 2 {
         return Err(bad(format!("coordinate must be 'lon,lat', got '{s}'")));
     }
-    let lon = p[0].trim().parse().map_err(|_| bad("bad longitude"))?;
-    let lat = p[1].trim().parse().map_err(|_| bad("bad latitude"))?;
+    let lon: f64 = p[0].trim().parse().map_err(|_| bad("bad longitude"))?;
+    let lat: f64 = p[1].trim().parse().map_err(|_| bad("bad latitude"))?;
+    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+        return Err(bad(format!("longitude out of range: {lon}")));
+    }
+    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        return Err(bad(format!("latitude out of range: {lat}")));
+    }
     Ok([lon, lat])
 }
 

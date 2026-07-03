@@ -44,18 +44,6 @@ impl PartialOrd for State {
     }
 }
 
-/// Maximum edge speed in m/s, for the A* heuristic (mirrors `astar.rs`).
-fn max_speed_mps(g: &Graph) -> f64 {
-    let mut best = f64::MIN_POSITIVE;
-    for e in 0..g.num_edges() {
-        let t = g.edge_time(e) as f64;
-        if t > 0.0 {
-            best = best.max(g.edge_length(e) as f64 / t);
-        }
-    }
-    best
-}
-
 /// Turn-aware fastest path from `src` to `dst`, honoring turn restrictions.
 ///
 /// `use_heuristic = true` runs A* (faster, point-to-point); `false` runs plain
@@ -67,7 +55,7 @@ pub fn turn_aware_path(g: &Graph, src: u32, dst: u32, use_heuristic: bool) -> Op
     let m = g.num_edges();
     let restr = g.restrictions();
     let goal = g.coord(dst);
-    let inv_max_speed = if use_heuristic { 1.0 / max_speed_mps(g) } else { 0.0 };
+    let inv_max_speed = if use_heuristic { 1.0 / g.max_speed_mps() } else { 0.0 };
     let h = |node: u32| -> f64 {
         if use_heuristic {
             haversine(g.coord(node), goal) * inv_max_speed
@@ -154,7 +142,7 @@ mod tests {
     fn turn_graph(restr: TurnRestrictions) -> Graph {
         let coords = vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [1.0, -1.0]];
         let osm_ids = vec![0, 1, 2, 3];
-        let e = |from, to, way| RawEdge { from, to, time_s: 1.0, length_m: 10.0, way };
+        let e = |from, to, way| RawEdge::new(from, to, 1.0, 10.0, way);
         let edges = vec![
             e(0, 1, 0), // w0
             e(1, 2, 1), // w1 straight

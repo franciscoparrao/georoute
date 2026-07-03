@@ -27,9 +27,10 @@ use crate::graph::Graph;
 use crate::index::{Snap, SpatialIndex};
 
 /// Quantity to minimize when routing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Metric {
     /// Fastest route (minimize travel time).
+    #[default]
     Time,
     /// Shortest route (minimize distance).
     Distance,
@@ -48,7 +49,7 @@ impl Metric {
 
 /// `(node, partial_time_s, partial_len_m)` — a snap endpoint with the partial
 /// cost in both metrics, so the search picks one and reporting keeps both.
-type Endpoint = (u32, f64, f64);
+pub type Endpoint = (u32, f64, f64);
 
 /// Route between two snapped points, minimizing `metric`.
 ///
@@ -98,8 +99,12 @@ fn same_segment(idx: &SpatialIndex, origin: &Snap, dest: &Snap) -> Option<Path> 
     Some(Path { time_s: time, length_m: len, nodes: vec![], geom: vec![origin.point, dest.point] })
 }
 
-/// Endpoints to seed the search from, with partial cost in to each.
-fn seeds_for(idx: &SpatialIndex, origin: &Snap) -> Vec<Endpoint> {
+/// Endpoints to seed a search from, with partial cost in to each — the
+/// segment-snapped equivalent of a zero-cost single nearest-vertex seed.
+/// Exposed so other point-to-point searches (e.g. a node-based CH query) can
+/// seed the same way `route_snapped` does instead of rounding to one vertex
+/// at zero cost.
+pub fn seeds_for(idx: &SpatialIndex, origin: &Snap) -> Vec<Endpoint> {
     let s = idx.segment(origin.seg);
     let (t, len) = (origin.t, s.len_m as f64);
     let mut v = Vec::new();
@@ -113,7 +118,8 @@ fn seeds_for(idx: &SpatialIndex, origin: &Snap) -> Vec<Endpoint> {
 }
 
 /// Endpoints the destination can be reached through, with partial cost in.
-fn targets_for(idx: &SpatialIndex, dest: &Snap) -> Vec<Endpoint> {
+/// See [`seeds_for`].
+pub fn targets_for(idx: &SpatialIndex, dest: &Snap) -> Vec<Endpoint> {
     let s = idx.segment(dest.seg);
     let (t, len) = (dest.t, s.len_m as f64);
     let mut v = Vec::new();
@@ -127,15 +133,19 @@ fn targets_for(idx: &SpatialIndex, dest: &Snap) -> Vec<Endpoint> {
 }
 
 /// Common search output: the interior node path and chosen seed/target nodes.
-struct SearchOut {
-    nodes: Vec<u32>,
-    seed_node: u32,
-    target_node: u32,
+/// Public so other searches over segment-snapped endpoints (e.g. a CH query)
+/// can hand their own result to [`finish`] and get the same accounting.
+pub struct SearchOut {
+    pub nodes: Vec<u32>,
+    pub seed_node: u32,
+    pub target_node: u32,
 }
 
 /// Assemble the final [`Path`]: sum true time and length along the chosen
-/// route, independent of which metric was optimized.
-fn finish(
+/// route, independent of which metric was optimized, plus the partial
+/// segment cost at each end (looked up from `seeds`/`targets` by which
+/// endpoint the search actually used).
+pub fn finish(
     g: &Graph,
     origin: &Snap,
     dest: &Snap,
@@ -158,7 +168,7 @@ fn finish(
     }
     let mut geom = Vec::with_capacity(out.nodes.len() + 2);
     geom.push(origin.point);
-    geom.extend(out.nodes.iter().map(|&n| g.coord(n)));
+    geom.extend(g.path_geometry(&out.nodes));
     geom.push(dest.point);
 
     Path { time_s: time, length_m: length, nodes: out.nodes, geom }
@@ -184,24 +194,13 @@ impl PartialOrd for St {
     }
 }
 
-fn max_speed_mps(g: &Graph) -> f64 {
-    let mut best = f64::MIN_POSITIVE;
-    for e in 0..g.num_edges() {
-        let t = g.edge_time(e) as f64;
-        if t > 0.0 {
-            best = best.max(g.edge_length(e) as f64 / t);
-        }
-    }
-    best
-}
-
 /// Admissible heuristic for a metric: straight-line distance, divided by the
 /// max speed for the time metric so the estimate stays a lower bound.
 fn heuristic(g: &Graph, goal: [f64; 2], use_heuristic: bool, metric: Metric) -> impl Fn(u32) -> f64 + '_ {
     let scale = match (use_heuristic, metric) {
         (false, _) => 0.0,
         (true, Metric::Distance) => 1.0,
-        (true, Metric::Time) => 1.0 / max_speed_mps(g),
+        (true, Metric::Time) => 1.0 / g.max_speed_mps(),
     };
     move |node: u32| {
         if scale == 0.0 {
@@ -428,8 +427,8 @@ mod tests {
         let osm_ids = vec![0, 1, 2, 3, 4, 5];
         let mut edges = Vec::new();
         let mut bi = |a, b, t: f32, l: f32, way| {
-            edges.push(RawEdge { from: a, to: b, time_s: t, length_m: l, way });
-            edges.push(RawEdge { from: b, to: a, time_s: t, length_m: l, way });
+            edges.push(RawEdge::new(a, b, t, l, way));
+            edges.push(RawEdge::new(b, a, t, l, way));
         };
         bi(0, 1, 1.0, 10.0, 0); // entry stub anchor→J
         bi(1, 2, 1.0, 100.0, 1); // J→A fast/long

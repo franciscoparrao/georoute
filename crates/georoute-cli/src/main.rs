@@ -10,11 +10,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
 use georoute_core::accessibility::{od_matrix, snap_places_indexed, two_sfca_decay};
-use georoute_core::algo::{Metric, route_snapped};
+use georoute_core::algo::{Metric, route_snapped, seeds_for, targets_for};
 use georoute_core::ch::{Ch, ChScratch, StoredCh, TurnCh};
 use georoute_core::index::SpatialIndex;
 use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
-use georoute_core::{Graph, Profile, endpoint_node, path_from_nodes, path_to_geojson};
+use georoute_core::{Graph, Profile, path_from_nodes, path_to_geojson};
 
 #[derive(Parser)]
 #[command(name = "georoute", version, about = "Routing & accessibility over OSM networks")]
@@ -53,9 +53,10 @@ enum Command {
         /// Ignore turn restrictions even if the graph carries them.
         #[arg(long)]
         ignore_turns: bool,
-        /// Optimize for "time" (fastest) or "distance" (shortest).
-        #[arg(long, default_value = "time")]
-        metric: String,
+        /// Optimize for "time" (fastest) or "distance" (shortest). Defaults to
+        /// "time"; with --ch, must match the metric the CH was built under.
+        #[arg(long)]
+        metric: Option<String>,
         /// Use a prebuilt contraction hierarchy (.chg) for fast queries.
         /// Note: CH is turn-agnostic and uses the metric it was built with.
         #[arg(long)]
@@ -196,7 +197,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Build { input, profile, output } => cmd_build(input, &profile, output),
         Command::Route { graph, from, to, algo, ignore_turns, metric, ch } => {
-            cmd_route(graph, &from, &to, &algo, ignore_turns, &metric, ch)
+            cmd_route(graph, &from, &to, &algo, ignore_turns, metric.as_deref(), ch)
         }
         Command::Transit {
             gtfs, date, from, departure, max_minutes, max_transfers, walk_radius, rt,
@@ -243,7 +244,7 @@ fn cmd_route(
     to: &str,
     algo: &str,
     ignore_turns: bool,
-    metric: &str,
+    metric: Option<&str>,
     ch: Option<PathBuf>,
 ) -> Result<()> {
     let g = load_graph(&graph)?;
@@ -254,22 +255,38 @@ fn cmd_route(
     let dest = idx
         .snap(parse_coord(to)?)
         .ok_or_else(|| anyhow!("destination is not near any road"))?;
-    let metric = parse_metric(metric)?;
+    let requested_metric = metric.map(parse_metric).transpose()?;
 
     // CH path: very fast. The node-based hierarchy is turn-agnostic; the
     // turn-aware one honors restrictions. Snap to road segments and query.
     if let Some(ch_path) = ch {
         let bytes = fs::read(&ch_path).with_context(|| format!("reading {}", ch_path.display()))?;
         let stored = StoredCh::from_bytes(&bytes).map_err(|e| anyhow!("deserialize CH: {e}"))?;
+        if let Some(req) = requested_metric
+            && req != stored.metric()
+        {
+            bail!(
+                "--metric {req:?} was requested, but {} was built for {:?}; rebuild the CH with `georoute ch --metric {req:?}` or drop --metric",
+                ch_path.display(),
+                stored.metric()
+            );
+        }
         let (path, label) = match stored {
             StoredCh::Node(ch) => {
-                let s = endpoint_node(&idx, &origin);
-                let d = endpoint_node(&idx, &dest);
+                // Seed both segment endpoints with their partial cost in,
+                // like `route_snapped`, instead of rounding to the single
+                // nearest vertex at zero cost.
+                let seeds = seeds_for(&idx, &origin);
+                let targets = targets_for(&idx, &dest);
+                let metric = ch.metric();
+                let scalar = |&(n, t, l): &(u32, f64, f64)| (n, if metric == Metric::Distance { l } else { t });
+                let srcs: Vec<(u32, f64)> = seeds.iter().map(scalar).collect();
+                let dsts: Vec<(u32, f64)> = targets.iter().map(scalar).collect();
                 let mut scratch = ChScratch::new(g.num_nodes());
                 let (_w, nodes) = ch
-                    .query(&mut scratch, s, d)
+                    .query_multi(&mut scratch, &srcs, &dsts)
                     .ok_or_else(|| anyhow!("no route found between the given points"))?;
-                (path_from_nodes(&g, &origin, &dest, &nodes), "CH, turn-agnostic")
+                (path_from_nodes(&g, &origin, &dest, &seeds, &targets, &nodes), "CH, turn-agnostic")
             }
             StoredCh::Turn(tch) => {
                 let mut scratch = ChScratch::new(g.num_edges());
@@ -298,6 +315,7 @@ fn cmd_route(
     };
     // Honor turn restrictions when the graph carries them, unless disabled.
     let turns = g.has_restrictions() && !ignore_turns;
+    let metric = requested_metric.unwrap_or_default();
     let path = route_snapped(&g, &idx, &origin, &dest, use_heuristic, turns, metric)
         .ok_or_else(|| anyhow!("no route found between the given points"))?;
     eprintln!(
@@ -357,9 +375,9 @@ fn cmd_transit(
         reached += 1;
         let s = &tt.stops[i];
         feats.push(format!(
-            r#"{{"type":"Feature","properties":{{"stop":"{}","name":"{}","minutes":{:.1}}},"geometry":{{"type":"Point","coordinates":[{:.6},{:.6}]}}}}"#,
-            s.id.replace('"', "'"),
-            s.name.replace('"', "'"),
+            r#"{{"type":"Feature","properties":{{"stop":{},"name":{},"minutes":{:.1}}},"geometry":{{"type":"Point","coordinates":[{:.6},{:.6}]}}}}"#,
+            json_string(&s.id),
+            json_string(&s.name),
             (*a - dep_s) as f64 / 60.0,
             s.lon,
             s.lat
@@ -430,9 +448,9 @@ fn cmd_multimodal(
                         hhmm(*arrive_s as f64)
                     );
                     format!(
-                        r#"{{"mode":"transit","from_stop":"{}","to_stop":"{}","depart":"{}","arrive":"{}"}}"#,
-                        tt.stops[*from_stop as usize].name.replace('"', "'"),
-                        tt.stops[*to_stop as usize].name.replace('"', "'"),
+                        r#"{{"mode":"transit","from_stop":{},"to_stop":{},"depart":"{}","arrive":"{}"}}"#,
+                        json_string(&tt.stops[*from_stop as usize].name),
+                        json_string(&tt.stops[*to_stop as usize].name),
                         hhmm(*depart_s as f64),
                         hhmm(*arrive_s as f64)
                     )
@@ -520,6 +538,9 @@ fn cmd_isochrone(graph: PathBuf, from: &str, minutes: &str, concave: Option<f64>
         .map(|m| m.trim().parse::<f64>().map(|v| v * 60.0))
         .collect::<Result<_, _>>()
         .map_err(|_| anyhow!("invalid --minutes list: {minutes}"))?;
+    if cutoffs.iter().any(|c| !c.is_finite() || *c < 0.0) {
+        bail!("--minutes must be finite and non-negative: {minutes}");
+    }
 
     if let Some(cell_m) = concave {
         emit_concave_isochrones(&g, src, &cutoffs, cell_m);
@@ -537,13 +558,13 @@ fn cmd_isochrone(graph: PathBuf, from: &str, minutes: &str, concave: Option<f64>
 /// emitted as a GeoJSON FeatureCollection of MultiPolygons (largest band first).
 fn emit_concave_isochrones(g: &Graph, src: u32, cutoffs: &[f64], cell_m: f64) {
     use georoute_core::algo::one_to_all;
-    use georoute_core::geo::concave_hull_grid;
+    use georoute_core::geo::{concave_hull_grid, rings_to_polygons};
     let cell_deg = cell_m / 111_320.0;
     let max_cut = cutoffs.iter().cloned().fold(0.0_f64, f64::max);
     let dist = one_to_all(g, src, Some(max_cut));
 
     let mut sorted: Vec<f64> = cutoffs.to_vec();
-    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    sorted.sort_by(|a, b| b.total_cmp(a));
     let mut features = Vec::new();
     for cut in sorted {
         let pts: Vec<[f64; 2]> = (0..g.num_nodes())
@@ -551,13 +572,26 @@ fn emit_concave_isochrones(g: &Graph, src: u32, cutoffs: &[f64], cell_m: f64) {
             .map(|i| g.coord(i as u32))
             .collect();
         let rings = concave_hull_grid(&pts, cell_deg);
-        eprintln!("  {:.0} min: {} nodes, {} ring(s)", cut / 60.0, pts.len(), rings.len());
-        let polys: Vec<String> = rings
+        let polygons = rings_to_polygons(&rings);
+        eprintln!(
+            "  {:.0} min: {} nodes, {} ring(s), {} polygon(s)",
+            cut / 60.0,
+            pts.len(),
+            rings.len(),
+            polygons.len()
+        );
+        let polys: Vec<String> = polygons
             .iter()
-            .map(|r| {
-                let cs: Vec<String> =
-                    r.iter().map(|p| format!("[{:.6},{:.6}]", p[0], p[1])).collect();
-                format!("[[{}]]", cs.join(","))
+            .map(|poly| {
+                let rings_str: Vec<String> = poly
+                    .iter()
+                    .map(|r| {
+                        let cs: Vec<String> =
+                            r.iter().map(|p| format!("[{:.6},{:.6}]", p[0], p[1])).collect();
+                        format!("[{}]", cs.join(","))
+                    })
+                    .collect();
+                format!("[{}]", rings_str.join(","))
             })
             .collect();
         features.push(format!(
@@ -674,6 +708,29 @@ fn cmd_access(
 
 // --- helpers ---------------------------------------------------------------
 
+/// Encode `s` as a quoted JSON string literal, escaping `"`, `\` and control
+/// characters per RFC 8259. Used for GTFS names/ids embedded in the hand-built
+/// JSON emitted by `transit`/`multimodal` — a plain `"{}"` placeholder would
+/// produce invalid JSON for names containing backslashes or control bytes (a
+/// bare `.replace('"', "'")` only handles quotes).
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn load_graph(path: &PathBuf) -> Result<Graph> {
     let bytes = fs::read(path).with_context(|| format!("reading graph {}", path.display()))?;
     Graph::from_bytes(&bytes).map_err(|e| anyhow!("deserialize graph: {e}"))
@@ -700,6 +757,12 @@ fn parse_coord(s: &str) -> Result<[f64; 2]> {
     }
     let lon: f64 = parts[0].trim().parse().context("parsing longitude")?;
     let lat: f64 = parts[1].trim().parse().context("parsing latitude")?;
+    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+        bail!("longitude out of range: {lon}");
+    }
+    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        bail!("latitude out of range: {lat}");
+    }
     Ok([lon, lat])
 }
 

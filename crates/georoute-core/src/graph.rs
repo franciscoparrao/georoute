@@ -10,7 +10,7 @@ use crate::geo::haversine;
 use crate::restriction::TurnRestrictions;
 
 /// A directed edge as produced by the OSM builder, before CSR packing.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RawEdge {
     pub from: u32,
     pub to: u32,
@@ -20,6 +20,20 @@ pub struct RawEdge {
     pub length_m: f32,
     /// Dense id of the OSM way this edge belongs to (for turn restrictions).
     pub way: u32,
+    /// Interior `[lon, lat]` points in travel direction, excluding the
+    /// endpoints — non-empty when this edge represents a compacted chain of
+    /// plain geometry nodes (see `osm::graph_from_pbf`). Empty for a plain
+    /// single-hop edge.
+    pub geom: Vec<[f64; 2]>,
+}
+
+impl RawEdge {
+    /// A directed edge with no interior geometry — the common case for
+    /// hand-built graphs (tests, the turn-aware CH's expanded graph) where
+    /// every edge spans exactly one hop.
+    pub fn new(from: u32, to: u32, time_s: f32, length_m: f32, way: u32) -> RawEdge {
+        RawEdge { from, to, time_s, length_m, way, geom: Vec::new() }
+    }
 }
 
 /// Immutable routable graph in CSR layout.
@@ -39,11 +53,20 @@ pub struct Graph {
     lengths: Vec<f32>,
     /// Dense way id per edge, parallel to `targets` (for turn restrictions).
     edge_ways: Vec<u32>,
+    /// CSR offsets into `geom_pool` per edge, length `num_edges + 1`.
+    geom_offsets: Vec<u32>,
+    /// Interior `[lon, lat]` points of compacted edges, concatenated; see
+    /// [`Graph::edge_interior`].
+    geom_pool: Vec<[f64; 2]>,
     /// Turn restrictions over `(via_node, from_way, to_way)`. Empty ⇒ none.
     #[serde(default)]
     restrictions: TurnRestrictions,
     /// Name of the profile used to build this graph.
     pub profile: String,
+    /// Maximum edge speed in m/s across the whole graph — a constant of the
+    /// graph, computed once here rather than rescanned by every A*-style
+    /// search that needs an admissible heuristic (`algo::astar`/`turn`/`snap`).
+    max_speed_mps: f64,
 }
 
 /// One outgoing edge as yielded while iterating a node's neighbors.
@@ -83,6 +106,13 @@ impl Graph {
     #[inline]
     pub fn coord(&self, node: u32) -> [f64; 2] {
         self.coords[node as usize]
+    }
+
+    /// Maximum edge speed in m/s across the graph — an admissible upper
+    /// bound for any A*-style haversine/speed heuristic.
+    #[inline]
+    pub fn max_speed_mps(&self) -> f64 {
+        self.max_speed_mps
     }
 
     /// Turn restrictions attached to this graph.
@@ -129,6 +159,31 @@ impl Graph {
         self.edge_ways[e]
     }
 
+    /// Interior `[lon, lat]` points of edge `e`, in travel direction,
+    /// excluding its endpoints. Empty for a plain single-hop edge; non-empty
+    /// when the edge represents a compacted chain of OSM geometry nodes.
+    #[inline]
+    pub fn edge_interior(&self, e: usize) -> &[[f64; 2]] {
+        &self.geom_pool[self.geom_offsets[e] as usize..self.geom_offsets[e + 1] as usize]
+    }
+
+    /// Full-fidelity `[lon, lat]` geometry of a node path: each node's
+    /// coordinate, with any traversed edge's compacted interior polyline
+    /// spliced in between — so a route or CH-reconstructed path renders the
+    /// true road curve, not a straight chord between distant junctions.
+    pub fn path_geometry(&self, nodes: &[u32]) -> Vec<[f64; 2]> {
+        let Some(&first) = nodes.first() else { return Vec::new() };
+        let mut out = Vec::with_capacity(nodes.len());
+        out.push(self.coord(first));
+        for w in nodes.windows(2) {
+            if let Some(e) = self.out_edges(w[0]).find(|&e| self.edge_target(e) == w[1]) {
+                out.extend_from_slice(self.edge_interior(e));
+            }
+            out.push(self.coord(w[1]));
+        }
+        out
+    }
+
     /// Snap a `[lon, lat]` query point to the nearest graph node by
     /// great-circle distance. Brute force — fine for city-scale graphs; a
     /// spatial index is a v0.2 optimization. Returns `(node, distance_m)`.
@@ -137,7 +192,7 @@ impl Graph {
             .iter()
             .enumerate()
             .map(|(i, &c)| (i as u32, haversine(point, c)))
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
     /// Build a CSR graph from a raw edge list and node attributes, with no
@@ -176,6 +231,7 @@ impl Graph {
         let mut times = vec![0f32; m];
         let mut lengths = vec![0f32; m];
         let mut edge_ways = vec![0u32; m];
+        let mut geom_lens = vec![0u32; m];
         // Edges are sorted by `from`, so a running cursor per source fills CSR.
         let mut cursor = offsets.clone();
         for e in &edges {
@@ -184,7 +240,34 @@ impl Graph {
             times[slot] = e.time_s;
             lengths[slot] = e.length_m;
             edge_ways[slot] = e.way;
+            geom_lens[slot] = e.geom.len() as u32;
             cursor[e.from as usize] += 1;
+        }
+
+        // Second pass: now that every edge's final slot and geometry length
+        // is known, prefix-sum the offsets and copy each edge's interior
+        // points into the pool at its slot (same cursor progression as above,
+        // so the same edge lands in the same slot both times).
+        let mut geom_offsets = vec![0u32; m + 1];
+        for i in 0..m {
+            geom_offsets[i + 1] = geom_offsets[i] + geom_lens[i];
+        }
+        let mut geom_pool = vec![[0.0f64; 2]; geom_offsets[m] as usize];
+        let mut cursor = offsets.clone();
+        for e in &edges {
+            let slot = cursor[e.from as usize] as usize;
+            let start = geom_offsets[slot] as usize;
+            geom_pool[start..start + e.geom.len()].copy_from_slice(&e.geom);
+            cursor[e.from as usize] += 1;
+        }
+
+        // A constant of the graph — computed once here instead of rescanned
+        // by every A*-style search that needs an admissible speed heuristic.
+        let mut max_speed_mps = f64::MIN_POSITIVE;
+        for i in 0..m {
+            if times[i] > 0.0 {
+                max_speed_mps = max_speed_mps.max(lengths[i] as f64 / times[i] as f64);
+            }
         }
 
         Graph {
@@ -195,20 +278,51 @@ impl Graph {
             times,
             lengths,
             edge_ways,
+            geom_offsets,
+            geom_pool,
             restrictions,
             profile,
+            max_speed_mps,
         }
     }
 
-    /// Serialize to a compact binary blob (bincode).
+    /// Serialize to a compact binary blob (bincode), prefixed with a 4-byte
+    /// magic header identifying the format and its version.
     pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
-        bincode::serialize(self)
+        let mut out = GRAPH_MAGIC.to_vec();
+        bincode::serialize_into(&mut out, self)?;
+        Ok(out)
     }
 
-    /// Deserialize from a binary blob produced by [`Graph::to_bytes`].
-    pub fn from_bytes(bytes: &[u8]) -> Result<Graph, bincode::Error> {
-        bincode::deserialize(bytes)
+    /// Deserialize from a binary blob produced by [`Graph::to_bytes`]. Rejects
+    /// files missing the `GRT3` magic header (wrong file, a `.chg` handed to
+    /// `build`, or a future incompatible format) with a clear error instead of
+    /// bincode's opaque decode failure.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Graph, GraphDecodeError> {
+        let body = bytes.strip_prefix(GRAPH_MAGIC).ok_or_else(|| {
+            let mut got = [0u8; 4];
+            let n = bytes.len().min(4);
+            got[..n].copy_from_slice(&bytes[..n]);
+            GraphDecodeError::BadMagic(got)
+        })?;
+        Ok(bincode::deserialize(body)?)
     }
+}
+
+/// 4-byte magic header for [`Graph::to_bytes`] (`"GRT" + format version 3`,
+/// bumped from `GRT2` when `Graph` gained the precomputed `max_speed_mps`).
+const GRAPH_MAGIC: &[u8; 4] = b"GRT3";
+
+/// Errors deserializing a [`Graph`] from bytes.
+#[derive(Debug, thiserror::Error)]
+pub enum GraphDecodeError {
+    #[error(
+        "not a georoute graph file: expected magic b\"GRT3\", found {0:?} (wrong file, or built \
+         with an incompatible georoute version)"
+    )]
+    BadMagic([u8; 4]),
+    #[error("corrupt graph file: {0}")]
+    Bincode(#[from] bincode::Error),
 }
 
 #[cfg(test)]
@@ -224,13 +338,7 @@ pub(crate) mod tests {
     pub(crate) fn square_graph() -> Graph {
         let coords = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
         let osm_ids = vec![10, 11, 12, 13];
-        let mk = |from, to, t| RawEdge {
-            from,
-            to,
-            time_s: t,
-            length_m: t * 10.0,
-            way: 0,
-        };
+        let mk = |from, to, t| RawEdge::new(from, to, t, t * 10.0, 0);
         // bidirectional ring 0-1-2-3-0
         let edges = vec![
             mk(0, 1, 1.0),
@@ -270,5 +378,33 @@ pub(crate) mod tests {
         let g = square_graph();
         let (node, _d) = g.nearest_node([0.01, 0.99]).unwrap();
         assert_eq!(node, 0);
+    }
+
+    #[test]
+    fn compacted_edge_carries_interior_geometry() {
+        // 0 -> 1, a two-hop chain compacted into a single edge whose
+        // interior polyline is [0.5, 0.1] (what osm.rs would produce for a
+        // chain through one plain geometry node).
+        let coords = vec![[0.0, 0.0], [1.0, 0.0]];
+        let osm_ids = vec![100, 101];
+        let mut edge = RawEdge::new(0, 1, 2.0, 20.0, 0);
+        edge.geom = vec![[0.5, 0.1]];
+        let g = Graph::from_edges(coords, osm_ids, vec![edge], "test".into());
+
+        assert_eq!(g.num_nodes(), 2);
+        assert_eq!(g.num_edges(), 1);
+        assert_eq!(g.edge_interior(0), &[[0.5, 0.1]]);
+        assert_eq!(
+            g.path_geometry(&[0, 1]),
+            vec![[0.0, 0.0], [0.5, 0.1], [1.0, 0.0]],
+            "path_geometry should splice in the compacted edge's interior point"
+        );
+    }
+
+    #[test]
+    fn path_geometry_of_plain_edges_has_no_splicing() {
+        let g = square_graph();
+        // 0 -> 1 is a plain (uncompacted) edge: no interior points to splice.
+        assert_eq!(g.path_geometry(&[0, 1]), vec![g.coord(0), g.coord(1)]);
     }
 }

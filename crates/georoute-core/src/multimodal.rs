@@ -14,11 +14,11 @@
 use rayon::prelude::*;
 
 use crate::accessibility::Decay;
-use crate::algo::{one_to_all, one_to_all_multi};
+use crate::algo::one_to_all_multi;
 use crate::graph::Graph;
 use crate::index::SpatialIndex;
 use crate::transit::{INF, StopLeg, Timetable};
-use crate::{endpoint_node, geo::convex_hull};
+use crate::{endpoint_seed, geo::convex_hull};
 
 /// One leg of a door-to-door multimodal itinerary.
 #[derive(Debug, Clone)]
@@ -49,19 +49,21 @@ pub struct Multimodal<'a> {
     g: &'a Graph,
     idx: &'a SpatialIndex,
     tt: &'a Timetable,
-    /// Foot-graph node nearest to each transit stop (`u32::MAX` if unsnappable).
-    stop_node: Vec<u32>,
+    /// Foot-graph node nearest each transit stop, and the real walking time
+    /// from the stop's true coordinate to that node (`u32::MAX`/`0.0` if
+    /// unsnappable) — see [`endpoint_seed`].
+    stop_seed: Vec<(u32, f64)>,
 }
 
 impl<'a> Multimodal<'a> {
     /// Snap every transit stop onto the foot graph. Do this once, then reuse.
     pub fn new(g: &'a Graph, idx: &'a SpatialIndex, tt: &'a Timetable) -> Multimodal<'a> {
-        let stop_node = tt
+        let stop_seed = tt
             .stops
             .iter()
-            .map(|s| idx.snap([s.lon, s.lat]).map(|sn| endpoint_node(idx, &sn)).unwrap_or(u32::MAX))
+            .map(|s| idx.snap([s.lon, s.lat]).map(|sn| endpoint_seed(g, idx, &sn)).unwrap_or((u32::MAX, 0.0)))
             .collect();
-        Multimodal { g, idx, tt, stop_node }
+        Multimodal { g, idx, tt, stop_seed }
     }
 
     /// Door-to-door reachability from `origin` leaving at `departure_s` (seconds
@@ -79,20 +81,23 @@ impl<'a> Multimodal<'a> {
         let Some(snap) = self.idx.snap(origin) else {
             return vec![f64::INFINITY; n];
         };
-        let onode = endpoint_node(self.idx, &snap);
+        let (onode, o_offset) = endpoint_seed(self.g, self.idx, &snap);
 
         // 1. Access: walk from the origin to reachable stops.
-        let access = one_to_all(self.g, onode, Some(max_s));
+        let access = one_to_all_multi(self.g, &[(onode, o_offset)], Some(max_s));
         let dep = departure_s as i32;
         let budget_clock = dep + max_s as i32;
         let mut sources = Vec::new();
-        for (i, &sn) in self.stop_node.iter().enumerate() {
+        for (i, &(sn, s_offset)) in self.stop_seed.iter().enumerate() {
             if sn == u32::MAX {
                 continue;
             }
             let w = access[sn as usize];
             if w.is_finite() {
-                sources.push((i as u32, dep + w as i32));
+                let total = w + s_offset;
+                if total <= max_s {
+                    sources.push((i as u32, dep + total as i32));
+                }
             }
         }
 
@@ -101,12 +106,12 @@ impl<'a> Multimodal<'a> {
 
         // 3. Egress: one multi-source walk seeded at the origin (walk-only) and
         //    each alighting stop at its elapsed time.
-        let mut seeds = vec![(onode, 0.0)];
-        for (i, &sn) in self.stop_node.iter().enumerate() {
+        let mut seeds = vec![(onode, o_offset)];
+        for (i, &(sn, s_offset)) in self.stop_seed.iter().enumerate() {
             if sn == u32::MAX || arr[i] == INF {
                 continue;
             }
-            let elapsed = (arr[i] - dep) as f64;
+            let elapsed = (arr[i] - dep) as f64 + s_offset;
             if elapsed <= max_s {
                 seeds.push((sn, elapsed));
             }
@@ -125,9 +130,9 @@ impl<'a> Multimodal<'a> {
     ) -> Option<f64> {
         let elapsed = self.reachability(origin, departure_s, max_s, max_rounds);
         let snap = self.idx.snap(dest)?;
-        let dnode = endpoint_node(self.idx, &snap);
+        let (dnode, d_offset) = endpoint_seed(self.g, self.idx, &snap);
         let t = elapsed[dnode as usize];
-        t.is_finite().then_some(t)
+        t.is_finite().then_some(t + d_offset)
     }
 
     /// Full leg-by-leg door-to-door itinerary from `origin` to `dest`, or
@@ -141,29 +146,33 @@ impl<'a> Multimodal<'a> {
         max_s: f64,
         max_rounds: usize,
     ) -> Option<Itinerary> {
-        let onode = endpoint_node(self.idx, &self.idx.snap(origin)?);
-        let dnode = endpoint_node(self.idx, &self.idx.snap(dest)?);
+        let (onode, o_offset) = endpoint_seed(self.g, self.idx, &self.idx.snap(origin)?);
+        let (dnode, d_offset) = endpoint_seed(self.g, self.idx, &self.idx.snap(dest)?);
         let dep = departure_s as i32;
 
         // Access walk, transit, and egress walk fields.
-        let access = one_to_all(self.g, onode, Some(max_s));
+        let access = one_to_all_multi(self.g, &[(onode, o_offset)], Some(max_s));
         let mut sources = Vec::new();
-        for (i, &sn) in self.stop_node.iter().enumerate() {
+        for (i, &(sn, s_offset)) in self.stop_seed.iter().enumerate() {
             if sn != u32::MAX && access[sn as usize].is_finite() {
-                sources.push((i as u32, dep + access[sn as usize] as i32));
+                let total = access[sn as usize] + s_offset;
+                if total <= max_s {
+                    sources.push((i as u32, dep + total as i32));
+                }
             }
         }
         let (arr, journey) = self.tt.raptor_journey(&sources, max_rounds, dep + max_s as i32);
-        let egress = one_to_all(self.g, dnode, Some(max_s)); // foot is symmetric
+        // foot is symmetric, so seeding at `dnode` gives "distance from dest".
+        let egress = one_to_all_multi(self.g, &[(dnode, d_offset)], Some(max_s));
 
         // Best transit egress stop (minimizing absolute arrival at dest).
         let mut best_arrive = f64::INFINITY;
         let mut best_e: Option<u32> = None;
-        for (i, &sn) in self.stop_node.iter().enumerate() {
+        for (i, &(sn, s_offset)) in self.stop_seed.iter().enumerate() {
             if sn == u32::MAX || arr[i] == INF || !egress[sn as usize].is_finite() {
                 continue;
             }
-            let total = arr[i] as f64 + egress[sn as usize];
+            let total = arr[i] as f64 + s_offset + egress[sn as usize];
             if total < best_arrive {
                 best_arrive = total;
                 best_e = Some(i as u32);
@@ -171,7 +180,7 @@ impl<'a> Multimodal<'a> {
         }
 
         // Walk-only option.
-        let direct = egress[onode as usize];
+        let direct = egress[onode as usize] + o_offset;
         let direct_arrive = departure_s + direct;
         let walk_only = || Itinerary {
             legs: vec![Leg::Walk { from: origin, to: dest, seconds: direct }],
@@ -209,7 +218,7 @@ impl<'a> Multimodal<'a> {
         legs.push(Leg::Walk {
             from: coord(e),
             to: dest,
-            seconds: egress[self.stop_node[e as usize] as usize],
+            seconds: self.stop_seed[e as usize].1 + egress[self.stop_seed[e as usize].0 as usize],
         });
         Some(Itinerary { legs, depart_s: departure_s, arrive_s: best_arrive })
     }
@@ -234,10 +243,11 @@ impl<'a> Multimodal<'a> {
         max_rounds: usize,
         decay: Decay,
     ) -> Vec<f64> {
-        // Snap demand points to street nodes once.
-        let demand_node: Vec<u32> = demand
+        // Snap demand points to street nodes once, keeping each one's own
+        // last-mile walk offset (see `endpoint_seed`).
+        let demand_seed: Vec<(u32, f64)> = demand
             .iter()
-            .map(|(c, _)| self.idx.snap(*c).map(|s| endpoint_node(self.idx, &s)).unwrap_or(u32::MAX))
+            .map(|(c, _)| self.idx.snap(*c).map(|s| endpoint_seed(self.g, self.idx, &s)).unwrap_or((u32::MAX, 0.0)))
             .collect();
 
         // Step 1: per-supply weighted ratio + door-to-door time to each demand.
@@ -245,9 +255,15 @@ impl<'a> Multimodal<'a> {
             .par_iter()
             .map(|&(coord, capacity)| {
                 let elapsed = self.reachability(coord, departure_s, catchment_s, max_rounds);
-                let times: Vec<f64> = demand_node
+                let times: Vec<f64> = demand_seed
                     .iter()
-                    .map(|&dn| if dn == u32::MAX { f64::INFINITY } else { elapsed[dn as usize] })
+                    .map(|&(dn, d_offset)| {
+                        if dn == u32::MAX || !elapsed[dn as usize].is_finite() {
+                            f64::INFINITY
+                        } else {
+                            elapsed[dn as usize] + d_offset
+                        }
+                    })
                     .collect();
                 let pop: f64 = demand
                     .iter()
@@ -288,6 +304,7 @@ impl<'a> Multimodal<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geo::haversine;
     use crate::graph::{Graph, RawEdge};
     use crate::transit::Stop;
 
@@ -302,10 +319,7 @@ mod tests {
         // Foot edges (bidirectional) with realistic walk times/lengths.
         let walk = |a: u32, b: u32, len: f32| {
             let t = len / (5000.0 / 3600.0); // seconds at 5 km/h
-            [
-                RawEdge { from: a, to: b, time_s: t, length_m: len, way: 0 },
-                RawEdge { from: b, to: a, time_s: t, length_m: len, way: 0 },
-            ]
+            [RawEdge::new(a, b, t, len, 0), RawEdge::new(b, a, t, len, 0)]
         };
         let mut edges = Vec::new();
         edges.extend(walk(0, 1, 111.0)); // O–A ~111 m
@@ -401,5 +415,51 @@ mod tests {
         let elapsed = mm.reachability([0.0, 0.0], 28740.0, 600.0, 3);
         assert_eq!(elapsed[0], 0.0); // origin node at time 0
         assert!(elapsed[1].is_finite()); // stop A reachable on foot
+    }
+
+    #[test]
+    fn origin_off_road_adds_the_real_walk_time_not_zero() {
+        // A point exactly on node O costs nothing extra; the same journey
+        // from a point ~56 m off the road (perpendicular to segment O-A)
+        // must cost roughly that extra walk, not the 0 `endpoint_node` used
+        // to silently assume. The destination sits between O and A, close
+        // enough that the direct walk always beats any transit-assisted
+        // detour through a stop — avoiding RAPTOR's whole-second clock
+        // truncation on stop seeds, which would otherwise add up-to-1s noise
+        // unrelated to this fix if a transit path were even close to
+        // competitive.
+        let (g, tt) = scene();
+        let idx = SpatialIndex::build(&g);
+        let mm = Multimodal::new(&g, &idx, &tt);
+        let dep = 28680.0;
+        let off_origin = [0.0, 0.0005];
+        let dest = [0.0003, 0.0];
+
+        let on_node = mm.travel_time([0.0, 0.0], dest, dep, 3600.0, 3).unwrap();
+        let off_node = mm.travel_time(off_origin, dest, dep, 3600.0, 3).unwrap();
+
+        let expected_extra = haversine(off_origin, [0.0, 0.0]) / g.max_speed_mps();
+        assert!(expected_extra > 1.0, "test setup should yield a nontrivial offset: {expected_extra}");
+        assert!(
+            (off_node - on_node - expected_extra).abs() < 1e-6,
+            "on_node={on_node} off_node={off_node} expected_extra={expected_extra}"
+        );
+    }
+
+    #[test]
+    fn two_sfca_charges_the_demand_points_own_last_mile_walk() {
+        // One supply, two equal-weight demand points near A: one sits
+        // exactly on the node, the other ~56 m off the road. Evaluated
+        // together (so the shared population denominator doesn't let the
+        // decay cancel out as it would for an isolated demand point), the
+        // off-road one must score strictly lower — its door-to-door time is
+        // strictly larger, not silently treated as if it were on the node.
+        let (g, tt) = scene();
+        let idx = SpatialIndex::build(&g);
+        let mm = Multimodal::new(&g, &idx, &tt);
+        let supply = vec![([0.0, 0.0], 100.0)];
+        let demand = vec![([0.001, 0.0], 50.0), ([0.001, 0.0005], 50.0)];
+        let scores = mm.two_sfca(&demand, &supply, 28680.0, 1200.0, 3, Decay::Linear);
+        assert!(scores[1] < scores[0], "{scores:?}");
     }
 }

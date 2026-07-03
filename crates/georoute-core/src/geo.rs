@@ -33,11 +33,7 @@ fn cross(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 /// ring. Degenerate inputs (< 3 unique points) return the input deduplicated.
 pub fn convex_hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
     let mut pts: Vec<[f64; 2]> = points.to_vec();
-    pts.sort_by(|p, q| {
-        p[0].partial_cmp(&q[0])
-            .unwrap()
-            .then(p[1].partial_cmp(&q[1]).unwrap())
-    });
+    pts.sort_by(|p, q| p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])));
     pts.dedup();
     let n = pts.len();
     if n < 3 {
@@ -152,17 +148,94 @@ pub fn concave_hull_grid(points: &[[f64; 2]], cell_deg: f64) -> Vec<Vec<[f64; 2]
     rings
 }
 
+/// Signed shoelace area of a closed ring (first point repeated at the end).
+/// Positive ⇒ counter-clockwise, negative ⇒ clockwise.
+fn signed_area(ring: &[[f64; 2]]) -> f64 {
+    let mut a = 0.0;
+    for w in ring.windows(2) {
+        a += w[0][0] * w[1][1] - w[1][0] * w[0][1];
+    }
+    a / 2.0
+}
+
+/// Ray-casting point-in-polygon test (even-odd rule). `ring` must be closed.
+fn point_in_ring(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
+    let mut inside = false;
+    for w in ring.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if (a[1] > p[1]) != (b[1] > p[1]) {
+            let x_at_p = a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+            if p[0] < x_at_p {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Classify boundary rings (as returned by [`concave_hull_grid`]) into
+/// GeoJSON-ready polygons — `[exterior, hole, hole, ...]` per polygon,
+/// exterior wound counter-clockwise and holes clockwise (RFC 7946 §3.1.6).
+///
+/// Rings never cross here (they're cell-grid boundaries), so containment is a
+/// strict tree: a ring nested inside an odd number of other rings is a hole
+/// of the smallest ring that contains it (its immediate parent); nested
+/// inside an even number (including zero) it's a new polygon's exterior.
+/// Without this, every ring — hole or not — would render as its own filled
+/// polygon, painting over the area it should instead cut out of.
+pub fn rings_to_polygons(rings: &[Vec<[f64; 2]>]) -> Vec<Vec<Vec<[f64; 2]>>> {
+    let n = rings.len();
+    // `containers[i]` = indices of every ring that contains ring `i`.
+    let containers: Vec<Vec<usize>> = (0..n)
+        .map(|i| {
+            let probe = rings[i][0];
+            (0..n).filter(|&j| j != i && point_in_ring(probe, &rings[j])).collect()
+        })
+        .collect();
+    let area = |i: usize| signed_area(&rings[i]).abs();
+
+    let mut polygons: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    let mut exterior_index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for i in 0..n {
+        if containers[i].len().is_multiple_of(2) {
+            let mut ring = rings[i].clone();
+            if signed_area(&ring) < 0.0 {
+                ring.reverse(); // exterior must be CCW
+            }
+            exterior_index.insert(i, polygons.len());
+            polygons.push(vec![ring]);
+        }
+    }
+    for i in 0..n {
+        if !containers[i].len().is_multiple_of(2) {
+            // The immediate parent is the smallest ring that still contains
+            // it — always an exterior, since containment depth alternates
+            // parity one step at a time in a strict nesting tree.
+            let parent = containers[i]
+                .iter()
+                .copied()
+                .min_by(|&a, &b| area(a).total_cmp(&area(b)))
+                .expect("a hole always has at least one container");
+            let &poly_i = exterior_index
+                .get(&parent)
+                .expect("a hole's immediate parent must be an exterior ring");
+            let mut ring = rings[i].clone();
+            if signed_area(&ring) > 0.0 {
+                ring.reverse(); // holes must be CW
+            }
+            polygons[poly_i].push(ring);
+        }
+    }
+    polygons
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Shoelace area of a closed ring (absolute, in coordinate units²).
     fn area(ring: &[[f64; 2]]) -> f64 {
-        let mut a = 0.0;
-        for w in ring.windows(2) {
-            a += w[0][0] * w[1][1] - w[1][0] * w[0][1];
-        }
-        a.abs() / 2.0
+        signed_area(ring).abs()
     }
 
     #[test]
@@ -189,6 +262,67 @@ mod tests {
     #[test]
     fn concave_hull_empty_input() {
         assert!(concave_hull_grid(&[], 1.0).is_empty());
+    }
+
+    /// A square ring, closed, in the given orientation.
+    fn square(x0: f64, y0: f64, x1: f64, y1: f64, ccw: bool) -> Vec<[f64; 2]> {
+        let ring = if ccw {
+            vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]
+        } else {
+            vec![[x0, y0], [x0, y1], [x1, y1], [x1, y0], [x0, y0]]
+        };
+        // Sanity-check the helper itself agrees with `signed_area`'s sign.
+        assert_eq!(signed_area(&ring) > 0.0, ccw);
+        ring
+    }
+
+    #[test]
+    fn rings_to_polygons_single_exterior_has_no_holes() {
+        let polys = rings_to_polygons(&[square(0.0, 0.0, 10.0, 10.0, false)]);
+        assert_eq!(polys.len(), 1);
+        assert_eq!(polys[0].len(), 1, "no containers ⇒ no holes");
+        assert!(signed_area(&polys[0][0]) > 0.0, "exterior must be wound CCW");
+    }
+
+    #[test]
+    fn rings_to_polygons_nests_a_hole_under_its_exterior() {
+        // A hole ring nested inside an exterior must become that polygon's
+        // second ring (RFC 7946 `[exterior, hole]`), not its own separate
+        // filled polygon painted on top.
+        let outer = square(0.0, 0.0, 10.0, 10.0, true);
+        let hole = square(3.0, 3.0, 7.0, 7.0, true); // input orientation shouldn't matter
+        let polys = rings_to_polygons(&[outer, hole]);
+        assert_eq!(polys.len(), 1, "one exterior, one hole ⇒ one polygon");
+        assert_eq!(polys[0].len(), 2);
+        assert!(signed_area(&polys[0][0]) > 0.0, "exterior must be CCW");
+        assert!(signed_area(&polys[0][1]) < 0.0, "hole must be CW");
+    }
+
+    #[test]
+    fn rings_to_polygons_separates_an_island_inside_a_hole() {
+        // outer (region) > hole (unreachable lake) > island (reachable
+        // patch inside the lake). Depth 0/1/2 ⇒ exterior/hole/exterior: two
+        // GeoJSON polygons — [outer, hole] and a standalone [island].
+        let outer = square(0.0, 0.0, 10.0, 10.0, true);
+        let hole = square(3.0, 3.0, 7.0, 7.0, false);
+        let island = square(4.0, 4.0, 6.0, 6.0, false);
+        let polys = rings_to_polygons(&[outer, hole, island]);
+        assert_eq!(polys.len(), 2);
+        let with_hole = polys.iter().find(|p| p.len() == 2).expect("outer+hole polygon");
+        let standalone = polys.iter().find(|p| p.len() == 1).expect("island polygon");
+        assert!(signed_area(&with_hole[0]) > 0.0);
+        assert!(signed_area(&with_hole[1]) < 0.0);
+        assert!(signed_area(&standalone[0]) > 0.0, "the island is itself an exterior, wound CCW");
+    }
+
+    #[test]
+    fn rings_to_polygons_keeps_disjoint_exteriors_separate() {
+        // Two side-by-side squares, neither containing the other.
+        let a = square(0.0, 0.0, 5.0, 5.0, true);
+        let b = square(10.0, 0.0, 15.0, 5.0, false);
+        let polys = rings_to_polygons(&[a, b]);
+        assert_eq!(polys.len(), 2);
+        assert!(polys.iter().all(|p| p.len() == 1));
     }
 
     #[test]

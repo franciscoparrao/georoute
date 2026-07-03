@@ -22,7 +22,7 @@ impl Path {
     /// The route geometry as `[lon, lat]` points.
     pub fn geometry(&self, g: &Graph) -> Vec<[f64; 2]> {
         if self.geom.is_empty() {
-            self.nodes.iter().map(|&n| g.coord(n)).collect()
+            g.path_geometry(&self.nodes)
         } else {
             self.geom.clone()
         }

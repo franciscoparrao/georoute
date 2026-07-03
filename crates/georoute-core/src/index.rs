@@ -143,19 +143,26 @@ impl SpatialIndex {
         let gx = ((point[0] - self.min_lon) / self.cell).floor() as i32;
         let gy = ((point[1] - self.min_lat) / self.cell).floor() as i32;
 
+        // Conservative meters-per-degree at this latitude: the grid is square
+        // in degrees, but a degree of longitude narrows in meters as |lat|
+        // grows (a degree of latitude does not), so using the latitude scale
+        // here could stop the search early at high latitudes. Using the
+        // smaller east-west scale keeps the bound below always safe.
+        let m_per_deg = (111_320.0 * point[1].to_radians().cos().abs()).max(1.0);
+
         let mut best: Option<Snap> = None;
-        let mut found_at: Option<i32> = None;
-        // Expand outward; once we have a hit, scan one extra ring (a segment in
-        // a neighboring cell can be closer than one in the hit cell) then stop.
         for r in 0..2000i32 {
-            if let Some(fr) = found_at
-                && r > fr + 1 {
+            // A point can sit at the very edge of its own cell, so anything
+            // outside the rings scanned so far is at least `(r-1) * cell`
+            // degrees away. Stop once that lower bound (in meters) can no
+            // longer beat the best match found so far.
+            if let Some(b) = &best {
+                let min_possible_m = f64::from((r - 1).max(0)) * self.cell * m_per_deg;
+                if min_possible_m > b.dist_m {
                     break;
                 }
-            self.scan_ring(point, gx, gy, r, &mut best);
-            if best.is_some() && found_at.is_none() {
-                found_at = Some(r);
             }
+            self.scan_ring(point, gx, gy, r, &mut best);
         }
         best
     }

@@ -46,23 +46,47 @@ pub fn endpoint_node(idx: &SpatialIndex, snap: &Snap) -> u32 {
     if snap.t <= 0.5 { seg.u } else { seg.v }
 }
 
+/// Like [`endpoint_node`], but also returns the real walking time from the
+/// query point to that endpoint: the straight-line "off-road" distance to
+/// the road (`snap.dist_m`) plus the along-segment distance to the endpoint,
+/// at the graph's walking speed. Plain `endpoint_node` implicitly treats that
+/// distance as zero, which biases every door-to-door multimodal time
+/// optimistic by up to half a block per endpoint (origin, destination, each
+/// transit stop, each 2SFCA demand point) — a systematic bias, not noise, for
+/// accessibility scoring. Meant for a **foot**-profile graph, where this
+/// matters; for driving, the equivalent partial cost is already handled by
+/// [`algo::route_snapped`]'s segment-endpoint seeding.
+pub fn endpoint_seed(g: &Graph, idx: &SpatialIndex, snap: &Snap) -> (u32, f64) {
+    let seg = idx.segment(snap.seg);
+    let (node, along_m) = if snap.t <= 0.5 {
+        (seg.u, snap.t * f64::from(seg.len_m))
+    } else {
+        (seg.v, (1.0 - snap.t) * f64::from(seg.len_m))
+    };
+    (node, (snap.dist_m + along_m) / g.max_speed_mps())
+}
+
 /// Build a routed [`Path`] from a sequence of graph nodes, summing the true
 /// time and length and attaching the snapped origin/destination points to the
-/// geometry. Used to turn a CH node path into a reportable route.
-pub fn path_from_nodes(g: &Graph, origin: &Snap, dest: &Snap, nodes: &[u32]) -> Path {
-    let mut time = 0.0;
-    let mut length = 0.0;
-    for w in nodes.windows(2) {
-        if let Some(e) = g.neighbors(w[0]).find(|e| e.to == w[1]) {
-            time += e.time_s as f64;
-            length += e.length_m as f64;
-        }
-    }
-    let mut geom = Vec::with_capacity(nodes.len() + 2);
-    geom.push(origin.point);
-    geom.extend(nodes.iter().map(|&n| g.coord(n)));
-    geom.push(dest.point);
-    Path { time_s: time, length_m: length, nodes: nodes.to_vec(), geom }
+/// geometry — including the partial cost of the bits of road before the
+/// first junction and after the last, the same accounting
+/// [`algo::route_snapped`] applies, so a CH-node route and a snapped search
+/// report identical numbers for the same query. `seeds`/`targets` are
+/// [`algo::seeds_for`]`(idx, origin)` / [`algo::targets_for`]`(idx, dest)`;
+/// pass `&[]` for a raw node path with no snap context (partial costs are
+/// then zero, as before this existed). Used to turn a CH node path into a
+/// reportable route.
+pub fn path_from_nodes(
+    g: &Graph,
+    origin: &Snap,
+    dest: &Snap,
+    seeds: &[algo::Endpoint],
+    targets: &[algo::Endpoint],
+    nodes: &[u32],
+) -> Path {
+    let seed_node = nodes.first().copied().unwrap_or(0);
+    let target_node = nodes.last().copied().unwrap_or(0);
+    algo::finish(g, origin, dest, seeds, targets, algo::SearchOut { nodes: nodes.to_vec(), seed_node, target_node })
 }
 
 /// Render a routed [`Path`] as a GeoJSON `Feature` with a `LineString`

@@ -37,24 +37,11 @@ impl PartialOrd for State {
     }
 }
 
-/// Maximum edge speed in m/s across the graph (used for the heuristic).
-fn max_speed_mps(g: &Graph) -> f64 {
-    let mut best = f64::MIN_POSITIVE;
-    for node in 0..g.num_nodes() as u32 {
-        for e in g.neighbors(node) {
-            if e.time_s > 0.0 {
-                best = best.max(e.length_m as f64 / e.time_s as f64);
-            }
-        }
-    }
-    best
-}
-
 /// Optimal path from `src` to `dst` via A*. Equivalent result to
 /// [`dijkstra_path`](super::dijkstra_path) but typically much faster.
 pub fn astar_path(g: &Graph, src: u32, dst: u32) -> Option<Path> {
     let n = g.num_nodes();
-    let inv_max_speed = 1.0 / max_speed_mps(g);
+    let inv_max_speed = 1.0 / g.max_speed_mps();
     let goal = g.coord(dst);
     let h = |node: u32| haversine(g.coord(node), goal) * inv_max_speed;
 

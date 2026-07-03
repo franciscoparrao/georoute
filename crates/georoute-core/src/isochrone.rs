@@ -49,7 +49,7 @@ pub fn isochrones(g: &Graph, src: u32, cutoffs_s: &[f64]) -> Vec<Isochrone> {
 pub fn isochrones_to_geojson(isos: &[Isochrone]) -> String {
     let mut features = Vec::new();
     let mut sorted: Vec<&Isochrone> = isos.iter().collect();
-    sorted.sort_by(|a, b| b.cutoff_s.partial_cmp(&a.cutoff_s).unwrap());
+    sorted.sort_by(|a, b| b.cutoff_s.total_cmp(&a.cutoff_s));
 
     for iso in sorted {
         let coords: Vec<String> = iso

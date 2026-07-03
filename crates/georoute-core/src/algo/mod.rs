@@ -10,4 +10,4 @@ mod turn;
 pub use turn::turn_aware_path;
 
 mod snap;
-pub use snap::{Metric, route_snapped};
+pub use snap::{Endpoint, Metric, SearchOut, finish, route_snapped, seeds_for, targets_for};

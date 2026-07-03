@@ -35,6 +35,9 @@ pub struct Ch {
     /// Every edge `(u,w) → (weight, midpoint)` for shortcut unpacking.
     edges: HashMap<(u32, u32), (f64, u32)>,
     shortcuts: usize,
+    /// Metric this hierarchy was built (and must be queried) under.
+    #[serde(default)]
+    metric: Metric,
 }
 
 /// Compressed adjacency: `off`, then parallel `to/weight/mid`.
@@ -80,6 +83,11 @@ impl ChScratch {
 impl Ch {
     pub fn num_shortcuts(&self) -> usize {
         self.shortcuts
+    }
+
+    /// Metric this hierarchy was built under; queries implicitly use it.
+    pub fn metric(&self) -> Metric {
+        self.metric
     }
 
     /// Serialize to a binary blob (bincode).
@@ -150,7 +158,7 @@ impl Ch {
 
         // Build the forward/backward up-graphs from the final edge set.
         let (fwd, bwd) = build_up_graphs(n, &edges, &level);
-        Ch { fwd, bwd, edges, shortcuts }
+        Ch { fwd, bwd, edges, shortcuts, metric }
     }
 
     /// Shortest weight and node path from `src` to `dst`, or `None` if
@@ -159,6 +167,23 @@ impl Ch {
         if src == dst {
             return Some((0.0, vec![src]));
         }
+        self.query_multi(scratch, &[(src, 0.0)], &[(dst, 0.0)])
+    }
+
+    /// Shortest weight and node path from any of `srcs` to any of `dsts`,
+    /// each seeded with its own initial offset cost — the CH equivalent of
+    /// [`crate::algo::one_to_all_multi`]'s multi-source search. Lets a
+    /// segment-snapped query seed both endpoints of the origin/destination
+    /// segment with their partial walk/drive cost in, exactly like
+    /// [`crate::algo::route_snapped`], instead of rounding to the single
+    /// nearest vertex at zero cost. `scratch` must have been created with the
+    /// same node count.
+    pub fn query_multi(
+        &self,
+        scratch: &mut ChScratch,
+        srcs: &[(u32, f64)],
+        dsts: &[(u32, f64)],
+    ) -> Option<(f64, Vec<u32>)> {
         scratch.qid += 1;
         let qid = scratch.qid;
         let (df, db, sf, sb) = (&mut scratch.df, &mut scratch.db, &mut scratch.sf, &mut scratch.sb);
@@ -166,14 +191,22 @@ impl Ch {
 
         let mut fq: BinaryHeap<Reverse<(OrdF, u32)>> = BinaryHeap::new();
         let mut bq: BinaryHeap<Reverse<(OrdF, u32)>> = BinaryHeap::new();
-        df[src as usize] = 0.0;
-        sf[src as usize] = qid;
-        pf[src as usize] = (NONE, NONE);
-        db[dst as usize] = 0.0;
-        sb[dst as usize] = qid;
-        pb[dst as usize] = (NONE, NONE);
-        fq.push(Reverse((OrdF(0.0), src)));
-        bq.push(Reverse((OrdF(0.0), dst)));
+        for &(s, off) in srcs {
+            if sf[s as usize] != qid || off < df[s as usize] {
+                df[s as usize] = off;
+                sf[s as usize] = qid;
+                pf[s as usize] = (NONE, NONE);
+                fq.push(Reverse((OrdF(off), s)));
+            }
+        }
+        for &(d, off) in dsts {
+            if sb[d as usize] != qid || off < db[d as usize] {
+                db[d as usize] = off;
+                sb[d as usize] = qid;
+                pb[d as usize] = (NONE, NONE);
+                bq.push(Reverse((OrdF(off), d)));
+            }
+        }
 
         let mut best = f64::INFINITY;
         let mut meet = NONE;
@@ -231,25 +264,29 @@ impl Ch {
         if meet == NONE {
             return None;
         }
-        Some((best, self.reconstruct(scratch, src, dst, meet)))
+        Some((best, self.reconstruct(scratch, meet)))
     }
 
-    /// Rebuild the original node path from the predecessor arrays at `meet`.
-    fn reconstruct(&self, s: &ChScratch, src: u32, dst: u32, meet: u32) -> Vec<u32> {
-        // Forward shortcut-edges s → meet (collected reversed).
+    /// Rebuild the original node path from the predecessor arrays at `meet`,
+    /// walking each side back to whichever seed it actually started from
+    /// (identified by the `(NONE, NONE)` sentinel `query_multi` plants at
+    /// every seed — real predecessors are always valid node ids).
+    fn reconstruct(&self, s: &ChScratch, meet: u32) -> Vec<u32> {
+        // Forward shortcut-edges src → meet (collected reversed).
         let mut fwd_edges = Vec::new();
         let mut x = meet;
-        while x != src {
+        while s.pf[x as usize].0 != NONE {
             let (p, mid) = s.pf[x as usize];
             fwd_edges.push((p, x, mid));
             x = p;
         }
+        let src = x;
         fwd_edges.reverse();
 
         // Backward shortcut-edges meet → dst (already in forward order).
         let mut bwd_edges = Vec::new();
         let mut x = meet;
-        while x != dst {
+        while s.pb[x as usize].0 != NONE {
             let (nx, mid) = s.pb[x as usize];
             bwd_edges.push((x, nx, mid));
             x = nx;
@@ -539,6 +576,11 @@ impl TurnCh {
         self.ch.num_shortcuts()
     }
 
+    /// Metric this hierarchy was built under; queries implicitly use it.
+    pub fn metric(&self) -> Metric {
+        self.metric
+    }
+
     pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
         bincode::serialize(self)
     }
@@ -566,7 +608,7 @@ impl TurnCh {
                     continue;
                 }
                 let w = metric.weight(g.edge_time(f), g.edge_length(f)) as f32;
-                raw.push(RawEdge { from: e as u32, to: f as u32, time_s: w, length_m: w, way: 0 });
+                raw.push(RawEdge::new(e as u32, f as u32, w, w, 0));
             }
         }
         let coords: Vec<[f64; 2]> = (0..e_count).map(|e| g.coord(g.edge_target(e))).collect();
@@ -659,7 +701,7 @@ impl TurnCh {
         }
         let mut geom = Vec::with_capacity(interior.len() + 2);
         geom.push(origin.point);
-        geom.extend(interior.iter().map(|&n| g.coord(n)));
+        geom.extend(g.path_geometry(&interior));
         geom.push(dest.point);
         Some(Path { time_s: time, length_m: length, nodes: interior, geom })
     }
@@ -672,12 +714,49 @@ pub enum StoredCh {
     Turn(TurnCh),
 }
 
+/// 4-byte magic header for [`StoredCh::to_bytes`] (`"CHG" + format version 1`).
+const CH_MAGIC: &[u8; 4] = b"CHG1";
+
+/// Errors deserializing a [`StoredCh`] from bytes.
+#[derive(Debug, thiserror::Error)]
+pub enum ChDecodeError {
+    #[error(
+        "not a georoute CH file: expected magic b\"CHG1\", found {0:?} (wrong file, a graph \
+         handed to --ch, or built with an incompatible georoute version)"
+    )]
+    BadMagic([u8; 4]),
+    #[error("corrupt CH file: {0}")]
+    Bincode(#[from] bincode::Error),
+}
+
 impl StoredCh {
+    /// Serialize to a compact binary blob (bincode), prefixed with a 4-byte
+    /// magic header identifying the format and its version.
     pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
-        bincode::serialize(self)
+        let mut out = CH_MAGIC.to_vec();
+        bincode::serialize_into(&mut out, self)?;
+        Ok(out)
     }
-    pub fn from_bytes(bytes: &[u8]) -> Result<StoredCh, bincode::Error> {
-        bincode::deserialize(bytes)
+
+    /// Deserialize from a binary blob produced by [`StoredCh::to_bytes`].
+    /// Rejects files missing the `CHG1` magic header with a clear error
+    /// instead of bincode's opaque decode failure.
+    pub fn from_bytes(bytes: &[u8]) -> Result<StoredCh, ChDecodeError> {
+        let body = bytes.strip_prefix(CH_MAGIC).ok_or_else(|| {
+            let mut got = [0u8; 4];
+            let n = bytes.len().min(4);
+            got[..n].copy_from_slice(&bytes[..n]);
+            ChDecodeError::BadMagic(got)
+        })?;
+        Ok(bincode::deserialize(body)?)
+    }
+
+    /// Metric this hierarchy was built under; queries implicitly use it.
+    pub fn metric(&self) -> Metric {
+        match self {
+            StoredCh::Node(ch) => ch.metric(),
+            StoredCh::Turn(tch) => tch.metric(),
+        }
     }
 }
 
@@ -698,8 +777,8 @@ mod tests {
         for i in 0..n {
             let j = (i + 1) % n;
             let w = 1.0 + ((i as u64 ^ seed) % 7) as f32;
-            edges.push(RawEdge { from: i, to: j, time_s: w, length_m: w, way: 0 });
-            edges.push(RawEdge { from: j, to: i, time_s: w, length_m: w, way: 0 });
+            edges.push(RawEdge::new(i, j, w, w, 0));
+            edges.push(RawEdge::new(j, i, w, w, 0));
         }
         // extra chords
         let mut x = seed;
@@ -712,7 +791,7 @@ mod tests {
                 continue;
             }
             let w = 1.0 + ((x >> 20) % 9) as f32;
-            edges.push(RawEdge { from: a, to: b, time_s: w, length_m: w, way: 0 });
+            edges.push(RawEdge::new(a, b, w, w, 0));
         }
         Graph::from_edges(coords, osm_ids, edges, "rng".into())
     }
@@ -736,8 +815,8 @@ mod tests {
         let mut edges = Vec::new();
         let mut way = 0u32;
         let road = |a: u32, b: u32, w: &mut u32, edges: &mut Vec<RawEdge>| {
-            edges.push(RawEdge { from: a, to: b, time_s: 1.0, length_m: 10.0, way: *w });
-            edges.push(RawEdge { from: b, to: a, time_s: 1.0, length_m: 10.0, way: *w });
+            edges.push(RawEdge::new(a, b, 1.0, 10.0, *w));
+            edges.push(RawEdge::new(b, a, 1.0, 10.0, *w));
             *w += 1;
         };
         for y in 0..3 {
@@ -809,6 +888,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn query_multi_matches_best_of_all_seed_target_combinations() {
+        // Two candidate sources with different offsets (as if seeding both
+        // endpoints of an origin segment, each with its own partial cost in)
+        // and two candidate targets likewise — mirrors how a segment-snapped
+        // CH route (M3) seeds `query_multi`. Uses the 3×3 `grid3` (uniform
+        // unit-weight edges, no parallel edges between any pair) rather than
+        // `random_graph`, whose extra chords can duplicate a ring edge —
+        // naive edge-by-edge reconstruction picking the wrong parallel twin
+        // is the separate, already-catalogued L2 finding, not what this test
+        // is after.
+        let g = grid3(TurnRestrictions::default());
+        let ch = Ch::build(&g, Metric::Time);
+        let mut sc = ChScratch::new(g.num_nodes());
+        // Grid ids (y*3+x): 0 1 2 / 3 4 5 / 6 7 8. Corner-to-corner Manhattan
+        // distances are 2 or 4 hops; offsets are picked so the true minimum
+        // is the *second* src paired with the *first* dst, not the naive
+        // first-listed combination.
+        let srcs = [(0u32, 5.0), (2u32, 0.0)];
+        let dsts = [(6u32, 0.0), (8u32, 5.0)];
+
+        let (got, nodes) = ch.query_multi(&mut sc, &srcs, &dsts).expect("reachable");
+
+        // Reference: brute-force every (src, dst) combination with plain
+        // Dijkstra, offsets added in.
+        let mut best = f64::INFINITY;
+        for &(s, s_off) in &srcs {
+            for &(d, d_off) in &dsts {
+                if let Some(p) = dijkstra_path(&g, s, d) {
+                    best = best.min(s_off + p.time_s + d_off);
+                }
+            }
+        }
+        assert!((got - best).abs() < 1e-6, "query_multi {got} vs brute force {best}");
+        assert!((got - 4.0).abs() < 1e-6, "expected the (2,0.0)->(6,0.0) combo to win, got {got}");
+
+        // The returned path must actually start/end at one of the seeds, and
+        // its true edge-summed weight plus that seed's offsets must equal
+        // the reported total.
+        let first = *nodes.first().unwrap();
+        let last = *nodes.last().unwrap();
+        let s_off = srcs.iter().find(|&&(n, _)| n == first).expect("starts at a src").1;
+        let d_off = dsts.iter().find(|&&(n, _)| n == last).expect("ends at a dst").1;
+        let mut sum = 0.0;
+        for pair in nodes.windows(2) {
+            let e = g.neighbors(pair[0]).find(|e| e.to == pair[1]).expect("edge exists");
+            sum += e.time_s as f64;
+        }
+        assert!((sum + s_off + d_off - got).abs() < 1e-6, "path sum {sum} + offsets vs reported {got}");
     }
 
     #[test]
