@@ -305,8 +305,13 @@ fn cmd_build(input: PathBuf, profile: &str, output: PathBuf) -> Result<()> {
     let (g, stats) = georoute_core::osm::graph_from_pbf(&input, &profile)
         .with_context(|| format!("building graph from {}", input.display()))?;
     if stats.disconnected_nodes_discarded > 0 {
+        let components = if stats.components_kept > 1 {
+            format!(", {} components kept", stats.components_kept)
+        } else {
+            String::new()
+        };
         eprintln!(
-            "  {} node(s) outside the giant connected component discarded ({} kept)",
+            "  {} node(s) outside the kept connected component(s) discarded ({} kept{components})",
             stats.disconnected_nodes_discarded,
             g.num_nodes()
         );
@@ -382,7 +387,7 @@ fn cmd_route(
                     .query_multi(&mut scratch, &srcs, &dsts)
                     .ok_or_else(|| anyhow!("no route found between the given points"))?;
                 (
-                    path_from_nodes(&g, &origin, &dest, &seeds, &targets, &nodes),
+                    path_from_nodes(&g, &origin, &dest, &seeds, &targets, metric, &nodes),
                     "CH, turn-agnostic",
                 )
             }
@@ -651,6 +656,10 @@ fn cmd_ch(graph: PathBuf, metric: &str, turns: bool, output: PathBuf) -> Result<
     Ok(())
 }
 
+/// `isochrones`/`--concave` re-filter/re-hull the whole reachable subgraph
+/// *per cutoff*; bound how many a `--minutes` list can carry.
+const MAX_ISOCHRONE_CUTOFFS: usize = 50;
+
 fn cmd_isochrone(graph: PathBuf, from: &str, minutes: &str, concave: Option<f64>) -> Result<()> {
     let g = load_graph(&graph)?;
     let src = snap(&g, parse_coord(from)?)?;
@@ -661,6 +670,12 @@ fn cmd_isochrone(graph: PathBuf, from: &str, minutes: &str, concave: Option<f64>
         .map_err(|_| anyhow!("invalid --minutes list: {minutes}"))?;
     if cutoffs.iter().any(|c| !c.is_finite() || *c < 0.0) {
         bail!("--minutes must be finite and non-negative: {minutes}");
+    }
+    if cutoffs.len() > MAX_ISOCHRONE_CUTOFFS {
+        bail!(
+            "too many --minutes cutoffs ({}); max {MAX_ISOCHRONE_CUTOFFS}",
+            cutoffs.len()
+        );
     }
 
     if let Some(cell_m) = concave {
@@ -781,6 +796,9 @@ fn cmd_access(
         "linear" => Decay::Linear,
         other => bail!("unknown decay '{other}' (use step, gaussian or linear)"),
     };
+    if !minutes.is_finite() || minutes <= 0.0 {
+        bail!("--minutes must be finite and positive: {minutes}");
+    }
     let g = load_graph(&graph)?;
     let idx = SpatialIndex::build(&g);
     let demand_raw = read_places(&demand)?;
@@ -898,13 +916,22 @@ fn parse_coord(s: &str) -> Result<[f64; 2]> {
     }
     let lon: f64 = parts[0].trim().parse().context("parsing longitude")?;
     let lat: f64 = parts[1].trim().parse().context("parsing latitude")?;
+    validate_lon_lat(lon, lat)?;
+    Ok([lon, lat])
+}
+
+/// Reject a non-finite or out-of-range `[lon, lat]` pair — shared by
+/// `parse_coord` (route/isochrone) and `read_places` (matrix/access), which
+/// previously skipped this check and could feed a huge-but-finite value
+/// straight into the spatial index's grid arithmetic.
+fn validate_lon_lat(lon: f64, lat: f64) -> Result<()> {
     if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
         bail!("longitude out of range: {lon}");
     }
     if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
         bail!("latitude out of range: {lat}");
     }
-    Ok([lon, lat])
+    Ok(())
 }
 
 /// Read a places CSV: `id,lon,lat[,value]`. A header line is auto-detected
@@ -926,6 +953,7 @@ fn read_places(path: &PathBuf) -> Result<Vec<(String, [f64; 2], f64)>> {
             _ if i == 0 => continue, // header row
             _ => bail!("{}:{}: lon/lat not numeric", path.display(), i + 1),
         };
+        validate_lon_lat(lon, lat).with_context(|| format!("{}:{}", path.display(), i + 1))?;
         let value = f
             .get(3)
             .and_then(|v| v.trim().parse::<f64>().ok())

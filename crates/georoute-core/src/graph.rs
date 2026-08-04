@@ -148,6 +148,16 @@ impl Graph {
         self.targets[e]
     }
 
+    /// Source (tail) node of edge `e` — the node whose `out_edges` range
+    /// contains it. `O(log V)` via binary search over the CSR offsets; only
+    /// used on the cold path of disambiguating a same-way turn-restriction
+    /// transition (reversal vs. continuing straight), not in a search's hot
+    /// loop.
+    #[inline]
+    pub fn edge_source(&self, e: usize) -> u32 {
+        (self.offsets.partition_point(|&o| o as usize <= e) - 1) as u32
+    }
+
     /// Travel time of edge `e` in seconds.
     #[inline]
     pub fn edge_time(&self, e: usize) -> f32 {
@@ -371,6 +381,16 @@ pub(crate) mod tests {
         let mut ns: Vec<u32> = g.neighbors(0).map(|e| e.to).collect();
         ns.sort();
         assert_eq!(ns, vec![1, 3]);
+    }
+
+    #[test]
+    fn edge_source_finds_the_owning_node_for_every_edge() {
+        let g = square_graph();
+        for node in 0..g.num_nodes() as u32 {
+            for e in g.out_edges(node) {
+                assert_eq!(g.edge_source(e), node, "edge {e}");
+            }
+        }
     }
 
     #[test]

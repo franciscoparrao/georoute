@@ -103,7 +103,8 @@ pub fn turn_aware_path(g: &Graph, src: u32, dst: u32, use_heuristic: bool) -> Op
         let from_way = g.edge_way(edge);
         for f in g.out_edges(via) {
             let to_way = g.edge_way(f);
-            if restr.forbids(via, from_way, to_way) {
+            let is_reversal = from_way == to_way && g.edge_target(f) == g.edge_source(edge);
+            if restr.forbids(via, from_way, to_way, is_reversal) {
                 continue;
             }
             let nc = cost + g.edge_time(f) as f64;
@@ -202,6 +203,44 @@ mod tests {
         let g = turn_graph(r);
         let p = turn_aware_path(&g, 0, 2, true).unwrap();
         assert_eq!(p.nodes, vec![0, 1, 3, 2]); // forced through the detour
+    }
+
+    #[test]
+    fn no_u_turn_blocks_reversal_but_not_continuing_straight() {
+        // A single unsplit OSM way (id 5) passes through `via`=1, which is
+        // forced into the graph as a vertex for some other reason (a real
+        // intersection, or another restriction's via-node). A `no_u_turn`
+        // registered at (via=1, way=5) must forbid only the literal reversal
+        // 1->0, never continuing straight 1->2 along the same way — even
+        // though both have from_way == to_way == 5.
+        let coords = vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]];
+        let osm_ids = vec![0, 1, 2];
+        let e = |from, to, way| RawEdge::new(from, to, 1.0, 10.0, way);
+        let edges = vec![
+            e(0, 1, 5), // arrive at via along way 5
+            e(1, 2, 5), // continue straight along the same way
+            e(1, 0, 5), // literal reversal back the way we came
+        ];
+        let mut r = TurnRestrictions::default();
+        r.add_no_u_turn(1, 5);
+        let g = Graph::from_edges_with(coords, osm_ids, edges, r, "test".into());
+
+        // Continuing straight must still work: the old way-only check
+        // (from_way == to_way == 5) would have wrongly forbidden this,
+        // exactly the bug this fix addresses.
+        let p = turn_aware_path(&g, 0, 2, true).unwrap();
+        assert_eq!(p.nodes, vec![0, 1, 2]);
+        assert!((p.time_s - 2.0).abs() < 1e-9);
+
+        // The restriction attached to this same graph still marks the
+        // literal reversal as forbidden (a `turn_aware_path` query can't
+        // observe this in isolation: the very first edge out of any query's
+        // `src` is always unconstrained, so a query starting at the via node
+        // itself never exercises the restriction — see `restriction.rs`'s
+        // `no_u_turn_forbids_reversal_but_not_continuing_straight` for the
+        // exhaustive behavioral spec).
+        assert!(g.restrictions().forbids(1, 5, 5, true));
+        assert!(!g.restrictions().forbids(1, 5, 5, false));
     }
 
     #[test]

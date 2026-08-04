@@ -42,9 +42,14 @@ pub enum OsmError {
 /// want the old CLI-style summary just print this themselves.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BuildStats {
-    /// Nodes, and edges touching them, dropped because they fell outside the
-    /// graph's giant strongly connected component (see `keep_giant_component`).
+    /// Nodes, and edges touching them, dropped because they fell outside
+    /// every strongly connected component kept (see `keep_giant_component`).
     pub disconnected_nodes_discarded: usize,
+    /// Number of strongly connected components kept — normally 1 (the
+    /// giant); more when a second component also cleared the size floor
+    /// (e.g. a real town/island reachable only by a bridge road that fell
+    /// outside this extract).
+    pub components_kept: usize,
     /// `type=restriction` relations successfully resolved onto dense node/way
     /// ids and kept.
     pub restrictions_resolved: usize,
@@ -73,6 +78,11 @@ struct RawRestriction {
     to_way: i64,
     /// `true` ⇒ `only_*` (whitelist), `false` ⇒ `no_*` (blacklist).
     only: bool,
+    /// `true` ⇒ `no_u_turn`/`only_u_turn`, which need reversal-aware
+    /// handling (see `restriction` module docs) instead of plain way
+    /// matching, since `from_way == to_way` is otherwise ambiguous with
+    /// continuing straight through an unsplit way at `via`.
+    is_u_turn: bool,
 }
 
 /// Build a [`Graph`] from a PBF file for the given routing profile.
@@ -256,7 +266,8 @@ pub fn graph_from_pbf<P: AsRef<Path>>(
     // components, not just weakly connected ones: a one-way bridge into a
     // side loop lets you drive in but never back out.
     let before = coords.len();
-    let component_of = keep_giant_component(&mut coords, &mut osm_ids, &mut edges);
+    let (component_of, components_kept) =
+        keep_giant_component(&mut coords, &mut osm_ids, &mut edges);
     let disconnected_nodes_discarded = before - coords.len();
 
     // --- Resolve turn restrictions onto dense ids --------------------------
@@ -274,7 +285,16 @@ pub fn graph_from_pbf<P: AsRef<Path>>(
         let Some(via) = component_of[via_before_filter as usize] else {
             continue; // via node fell outside the giant component
         };
-        if rr.only {
+        // A genuine u_turn restriction always has from_way == to_way; if a
+        // malformed relation tags `*_u_turn` with distinct ways there's no
+        // reversal ambiguity to resolve, so fall back to plain way matching.
+        if rr.is_u_turn && from_way == to_way {
+            if rr.only {
+                restrictions.add_only_u_turn(via, from_way);
+            } else {
+                restrictions.add_no_u_turn(via, from_way);
+            }
+        } else if rr.only {
             restrictions.add_only(via, from_way, to_way);
         } else {
             restrictions.add_no(via, from_way, to_way);
@@ -284,6 +304,7 @@ pub fn graph_from_pbf<P: AsRef<Path>>(
 
     let stats = BuildStats {
         disconnected_nodes_discarded,
+        components_kept,
         restrictions_resolved: resolved,
         restrictions_total: raw_restrictions.len(),
     };
@@ -291,20 +312,21 @@ pub fn graph_from_pbf<P: AsRef<Path>>(
     Ok((graph, stats))
 }
 
-/// Discard every node not in the graph's giant strongly connected component
-/// (Kosaraju, two `O(V+E)` DFS passes), remapping `coords`/`osm_ids`/`edges`
-/// down to the survivors in place. Returns the per-old-node remap (`None` ⇒
-/// dropped) so callers can translate ids collected before filtering (e.g.
-/// turn-restriction via-nodes, resolved from OSM ids independently of
-/// `edges`).
+/// Discard every node not in the graph's giant strongly connected component,
+/// or another one large enough to matter (see `MIN_COMPONENT_NODES`/
+/// `MIN_COMPONENT_FRACTION`) — Kosaraju, two `O(V+E)` DFS passes — remapping
+/// `coords`/`osm_ids`/`edges` down to the survivors in place. Returns the
+/// per-old-node remap (`None` ⇒ dropped), so callers can translate ids
+/// collected before filtering (e.g. turn-restriction via-nodes, resolved
+/// from OSM ids independently of `edges`), and the number of components kept.
 fn keep_giant_component(
     coords: &mut Vec<[f64; 2]>,
     osm_ids: &mut Vec<i64>,
     edges: &mut Vec<RawEdge>,
-) -> Vec<Option<u32>> {
+) -> (Vec<Option<u32>>, usize) {
     let n = coords.len();
     if n == 0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
 
     let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -371,14 +393,36 @@ fn keep_giant_component(
         .max_by_key(|&(_, &s)| s)
         .map(|(i, _)| i as u32)
     else {
-        return vec![None; n];
+        return (vec![None; n], 0);
     };
+
+    // Keeping only the single largest component silently discards a second
+    // real, internally-connected component (a separate town/island reachable
+    // only by a bridge road that fell outside this extract) — not just the
+    // routing-artifact slivers this filter targets. Keep the giant
+    // unconditionally, plus any other component clearing an absolute or
+    // relative size floor. The relative floor also requires
+    // `MIN_COMPONENT_FRACTION_FLOOR` nodes so it can't be satisfied trivially
+    // on a tiny total graph (1% of a 7-node test graph is a fraction of a
+    // node) — it only kicks in once the extract is large enough for "1% of
+    // it" to mean something.
+    let keep: Vec<bool> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            i as u32 == giant
+                || s >= MIN_COMPONENT_NODES
+                || (s >= MIN_COMPONENT_FRACTION_FLOOR
+                    && (s as f64) >= n as f64 * MIN_COMPONENT_FRACTION)
+        })
+        .collect();
+    let components_kept = keep.iter().filter(|&&k| k).count();
 
     let mut remap: Vec<Option<u32>> = vec![None; n];
     let mut new_coords = Vec::with_capacity(n);
     let mut new_osm_ids = Vec::with_capacity(n);
     for i in 0..n {
-        if component[i] == giant {
+        if keep[component[i] as usize] {
             remap[i] = Some(new_coords.len() as u32);
             new_coords.push(coords[i]);
             new_osm_ids.push(osm_ids[i]);
@@ -396,8 +440,17 @@ fn keep_giant_component(
         _ => false,
     });
 
-    remap
+    (remap, components_kept)
 }
+
+/// Absolute floor (nodes) for a non-giant strongly connected component to
+/// survive `keep_giant_component`.
+const MIN_COMPONENT_NODES: usize = 500;
+/// Relative floor (fraction of the whole extract's nodes) for the same.
+const MIN_COMPONENT_FRACTION: f64 = 0.01;
+/// Minimum absolute size before the relative floor applies at all (see
+/// `keep_giant_component`).
+const MIN_COMPONENT_FRACTION_FLOOR: usize = 50;
 
 /// Look up (or intern) the dense node index for OSM node `osm`, allocating a
 /// new one and recording its coordinate on first sight. Returns `None` if
@@ -515,6 +568,7 @@ fn parse_restriction(r: &osmpbf::Relation) -> Option<RawRestriction> {
     } else {
         return None; // e.g. unrecognized restriction value
     };
+    let is_u_turn = kind.ends_with("u_turn");
 
     let (mut from_way, mut via_node, mut to_way) = (None, None, None);
     for m in r.members() {
@@ -532,6 +586,7 @@ fn parse_restriction(r: &osmpbf::Relation) -> Option<RawRestriction> {
         via_node: via_node?,
         to_way: to_way?,
         only,
+        is_u_turn,
     })
 }
 
@@ -624,7 +679,10 @@ fn barrier_blocks_by_default(barrier: &str, motorized: bool) -> bool {
     match barrier {
         // Meant to stop vehicles; pedestrians pass through by default.
         "bollard" | "cycle_barrier" | "kissing_gate" | "stile" | "lift_gate" | "block" => motorized,
-        "no" => false,
+        // A kerb/dropped-kerb marker and a "no" barrier value never block anyone.
+        "no" | "kerb" => false,
+        // Engineered to stop livestock while letting vehicles/pedestrians through.
+        "cattle_grid" => false,
         // gate, wall, fence, entrance, ... block everyone until tagged open.
         _ => true,
     }
@@ -899,6 +957,14 @@ mod tests {
     }
 
     #[test]
+    fn kerb_and_cattle_grid_never_block_by_default() {
+        assert!(!barrier_blocks_by_default("kerb", true));
+        assert!(!barrier_blocks_by_default("kerb", false));
+        assert!(!barrier_blocks_by_default("cattle_grid", true));
+        assert!(!barrier_blocks_by_default("cattle_grid", false));
+    }
+
+    #[test]
     fn node_is_blocked_respects_explicit_access_override() {
         // A gate explicitly tagged motor_vehicle=yes should not block cars.
         let tags = vec![("barrier", "gate"), ("motor_vehicle", "yes")];
@@ -926,12 +992,13 @@ mod tests {
             RawEdge::new(0, 3, 1.0, 10.0, 0),
         ];
 
-        let remap = keep_giant_component(&mut coords, &mut osm_ids, &mut edges);
+        let (remap, components_kept) = keep_giant_component(&mut coords, &mut osm_ids, &mut edges);
 
         assert_eq!(coords.len(), 4);
         assert_eq!(osm_ids, vec![10, 11, 12, 13]);
         assert_eq!(edges.len(), 8);
         assert_eq!(remap, vec![Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!(components_kept, 1);
     }
 
     #[test]
@@ -968,7 +1035,7 @@ mod tests {
             RawEdge::new(4, 6, 1.0, 10.0, 0),
         ];
 
-        let remap = keep_giant_component(&mut coords, &mut osm_ids, &mut edges);
+        let (remap, components_kept) = keep_giant_component(&mut coords, &mut osm_ids, &mut edges);
 
         assert_eq!(
             osm_ids,
@@ -983,11 +1050,67 @@ mod tests {
         assert_eq!(remap[4], None);
         assert_eq!(remap[5], None);
         assert_eq!(remap[6], None);
+        assert_eq!(
+            components_kept, 1,
+            "the 3-node island is far below both size floors"
+        );
         for e in &edges {
             assert!(
                 e.from < 4 && e.to < 4,
                 "no surviving edge should reference a dropped node"
             );
         }
+    }
+
+    /// A bidirectional ring of `n` nodes starting at `offset`, as its own
+    /// strongly connected component disjoint from everything else.
+    fn ring(offset: u32, n: u32) -> (Vec<[f64; 2]>, Vec<i64>, Vec<RawEdge>) {
+        let coords = (0..n).map(|i| [offset as f64, i as f64]).collect();
+        let osm_ids = (offset..offset + n).map(i64::from).collect();
+        let mut edges = Vec::new();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            edges.push(RawEdge::new(offset + i, offset + j, 1.0, 10.0, 0));
+            edges.push(RawEdge::new(offset + j, offset + i, 1.0, 10.0, 0));
+        }
+        (coords, osm_ids, edges)
+    }
+
+    #[test]
+    fn a_second_large_component_survives_alongside_the_giant() {
+        // Giant (600 nodes) and a second, fully disjoint component (550
+        // nodes) both clear MIN_COMPONENT_NODES (500) — e.g. two towns whose
+        // connecting road fell outside the extract. A 3-node island stays
+        // far below any floor and must still be dropped.
+        let (c1, o1, e1) = ring(0, 600);
+        let (c2, o2, e2) = ring(600, 550);
+        let (c3, o3, e3) = ring(1150, 3);
+
+        let mut coords = c1;
+        coords.extend(c2);
+        coords.extend(c3);
+        let mut osm_ids = o1;
+        osm_ids.extend(o2);
+        osm_ids.extend(o3);
+        let mut edges = e1;
+        edges.extend(e2);
+        edges.extend(e3);
+
+        let (remap, components_kept) = keep_giant_component(&mut coords, &mut osm_ids, &mut edges);
+
+        assert_eq!(components_kept, 2, "both size-500+ rings survive");
+        assert_eq!(coords.len(), 1150, "600 + 550, the 3-node island dropped");
+        assert!(
+            remap[0..600].iter().all(Option::is_some),
+            "giant ring node dropped"
+        );
+        assert!(
+            remap[600..1150].iter().all(Option::is_some),
+            "second ring node dropped"
+        );
+        assert!(
+            remap[1150..1153].iter().all(Option::is_none),
+            "3-node island should still be dropped"
+        );
     }
 }

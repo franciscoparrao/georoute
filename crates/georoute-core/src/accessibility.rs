@@ -131,10 +131,14 @@ pub enum Decay {
 }
 
 impl Decay {
-    /// Weight for travel time `t` under catchment `c` (both seconds).
+    /// Weight for travel time `t` under catchment `c` (both seconds). `0.0`
+    /// for any non-finite or non-positive `c`, or non-finite `t` — without
+    /// this guard, `c == 0.0` (a demand point colocated with a supply node)
+    /// divides by zero in `Linear`/`Gaussian`, and `c.is_nan()` makes `t > c`
+    /// always false, silently disabling even the `Step` cutoff.
     #[inline]
     pub fn weight(self, t: f64, c: f64) -> f64 {
-        if t > c {
+        if !c.is_finite() || c <= 0.0 || !t.is_finite() || t > c {
             return 0.0;
         }
         match self {
@@ -241,6 +245,24 @@ mod tests {
         assert!(g > 0.0 && g < 1.0, "midpoint Gaussian weight {g}");
         assert!((Decay::Linear.weight(50.0, 100.0) - 0.5).abs() < 1e-9);
         assert_eq!(Decay::Step.weight(50.0, 100.0), 1.0);
+    }
+
+    #[test]
+    fn decay_weight_never_produces_nan_or_silently_disables_the_cutoff() {
+        for d in [Decay::Step, Decay::Gaussian, Decay::Linear] {
+            // A demand point colocated with the supply node (t=0) under a
+            // zero-length catchment: `1.0 - 0.0/0.0` etc. must not leak NaN.
+            assert_eq!(d.weight(0.0, 0.0), 0.0, "{d:?} zero catchment");
+            // A NaN catchment (e.g. from an unvalidated `minutes=NaN`) must
+            // not disable the cutoff -- `t > c` is always false for NaN `c`.
+            assert_eq!(d.weight(50.0, f64::NAN), 0.0, "{d:?} NaN catchment");
+            assert_eq!(d.weight(f64::NAN, 100.0), 0.0, "{d:?} NaN travel time");
+            assert_eq!(
+                d.weight(50.0, f64::INFINITY),
+                0.0,
+                "{d:?} infinite catchment"
+            );
+        }
     }
 
     #[test]

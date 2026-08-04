@@ -206,6 +206,16 @@ async fn route(
             .snap(to)
             .ok_or_else(|| bad("destination is not near any road"))?;
         let ch = if want_ch { st2.ch.as_ref() } else { None };
+        if let Some(stored) = ch
+            && q.metric.is_some()
+            && metric != stored.metric()
+        {
+            return Err(bad(format!(
+                "metric={metric:?} was requested, but the loaded CH was built for {:?}; drop \
+                 &metric or load a CH built with that metric",
+                stored.metric()
+            )));
+        }
         let path = match ch {
             Some(StoredCh::Node(ch)) => {
                 // Seed both segment endpoints with their partial cost in,
@@ -229,7 +239,7 @@ async fn route(
                 let r = ch.query_multi(&mut s, &srcs, &dsts);
                 st2.checkin(s);
                 let (_, nodes) = r.ok_or_else(not_found)?;
-                path_from_nodes(&st2.g, &o, &d, &seeds, &targets, &nodes)
+                path_from_nodes(&st2.g, &o, &d, &seeds, &targets, ch.metric(), &nodes)
             }
             Some(StoredCh::Turn(t)) => {
                 let mut s = st2.checkout();
@@ -270,6 +280,12 @@ async fn isochrone(
         .map_err(|_| bad("invalid minutes list"))?;
     if cutoffs.iter().any(|c| !c.is_finite() || *c < 0.0) {
         return Err(bad("minutes must be finite and non-negative"));
+    }
+    if cutoffs.len() > MAX_ISOCHRONE_CUTOFFS {
+        return Err(bad(format!(
+            "too many minute cutoffs ({}); max {MAX_ISOCHRONE_CUTOFFS} per request",
+            cutoffs.len()
+        )));
     }
 
     // The one-to-all search behind isochrones scans the whole reachable
@@ -315,6 +331,15 @@ async fn matrix(
             req.origins.len()
         )));
     }
+    if req.origins.len().saturating_mul(req.destinations.len()) > MAX_MATRIX_CELLS {
+        return Err(bad(format!(
+            "origins × destinations ({} × {}) exceeds the {MAX_MATRIX_CELLS}-cell cap per request",
+            req.origins.len(),
+            req.destinations.len()
+        )));
+    }
+    validate_coords(&req.origins)?;
+    validate_coords(&req.destinations)?;
 
     let st2 = st.clone();
     let minutes = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
@@ -374,6 +399,21 @@ async fn access(
             req.supply.len()
         )));
     }
+    if req.supply.len().saturating_mul(req.demand.len()) > MAX_MATRIX_CELLS {
+        return Err(bad(format!(
+            "supply × demand ({} × {}) exceeds the {MAX_MATRIX_CELLS}-cell cap per request",
+            req.supply.len(),
+            req.demand.len()
+        )));
+    }
+    if !req.minutes.is_finite() || req.minutes <= 0.0 {
+        return Err(bad(format!(
+            "minutes must be finite and positive: {}",
+            req.minutes
+        )));
+    }
+    validate_valued_coords(&req.demand)?;
+    validate_valued_coords(&req.supply)?;
 
     let decay = parse_decay(req.decay.as_deref())?;
     let st2 = st.clone();
@@ -437,6 +477,19 @@ fn task_panicked(_: tokio::task::JoinError) -> ApiError {
 /// request can't tie up every worker thread for the whole process.
 const MAX_SEARCH_SOURCES: usize = 2_000;
 
+/// `/matrix`'s response (`origins × destinations` cells) and `/access`'s
+/// per-supply scratch (`supply × demand` floats) both scale with the
+/// *product* of the two point counts, not just the side bounded by
+/// [`MAX_SEARCH_SOURCES`] — a request with few origins/supply points but a
+/// huge destinations/demand list (uncapped otherwise) can still allocate
+/// gigabytes from one small POST body. Cap the product directly.
+const MAX_MATRIX_CELLS: usize = 1_000_000;
+
+/// `/isochrone` re-filters all of `g.num_nodes()` and runs a convex-hull
+/// computation *per cutoff* — unlike `/matrix`/`/access`, nothing bounded how
+/// many cutoffs a `minutes=` list could carry.
+const MAX_ISOCHRONE_CUTOFFS: usize = 50;
+
 fn geojson(body: String) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
@@ -448,13 +501,38 @@ fn parse_coord(s: &str) -> Result<[f64; 2], ApiError> {
     }
     let lon: f64 = p[0].trim().parse().map_err(|_| bad("bad longitude"))?;
     let lat: f64 = p[1].trim().parse().map_err(|_| bad("bad latitude"))?;
+    validate_lon_lat(lon, lat)?;
+    Ok([lon, lat])
+}
+
+/// Reject a non-finite or out-of-range `[lon, lat]` pair. `/route` and
+/// `/isochrone` already go through this via [`parse_coord`]; `/matrix` and
+/// `/access` take raw `[f64; N]` arrays straight from JSON and must call this
+/// explicitly for every point before snapping — an out-of-range-but-finite
+/// value (e.g. `1e20`) sails through `serde_json` and can overflow the
+/// spatial index's grid arithmetic downstream.
+fn validate_lon_lat(lon: f64, lat: f64) -> Result<(), ApiError> {
     if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
         return Err(bad(format!("longitude out of range: {lon}")));
     }
     if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
         return Err(bad(format!("latitude out of range: {lat}")));
     }
-    Ok([lon, lat])
+    Ok(())
+}
+
+fn validate_coords(points: &[[f64; 2]]) -> Result<(), ApiError> {
+    for p in points {
+        validate_lon_lat(p[0], p[1])?;
+    }
+    Ok(())
+}
+
+fn validate_valued_coords(points: &[[f64; 3]]) -> Result<(), ApiError> {
+    for p in points {
+        validate_lon_lat(p[0], p[1])?;
+    }
+    Ok(())
 }
 
 fn parse_metric(m: Option<&str>) -> Result<Metric, ApiError> {
@@ -524,6 +602,38 @@ mod tests {
             ch: None,
             ch_label: "none",
             scratch_n: 0,
+            pool: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Same graph as [`test_state`], but with a node-based CH built under
+    /// the default (Time) metric — for exercising the `ch=true&metric=...`
+    /// mismatch check.
+    fn test_state_with_ch() -> Arc<AppState> {
+        use georoute_core::ch::Ch;
+        let coords = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let osm_ids = vec![10, 11, 12, 13];
+        let mk = |from, to, t| RawEdge::new(from, to, t, t * 10.0, 0);
+        let edges = vec![
+            mk(0, 1, 1.0),
+            mk(1, 0, 1.0),
+            mk(1, 2, 1.0),
+            mk(2, 1, 1.0),
+            mk(2, 3, 1.0),
+            mk(3, 2, 1.0),
+            mk(3, 0, 2.0),
+            mk(0, 3, 2.0),
+        ];
+        let g = Graph::from_edges(coords, osm_ids, edges, "test".into());
+        let idx = SpatialIndex::build(&g);
+        let ch = Ch::build(&g, Metric::Time);
+        let scratch_n = g.num_nodes();
+        Arc::new(AppState {
+            g,
+            idx,
+            ch: Some(StoredCh::Node(ch)),
+            ch_label: "node",
+            scratch_n,
             pool: Mutex::new(Vec::new()),
         })
     }
@@ -599,6 +709,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn route_rejects_a_metric_mismatch_with_the_loaded_ch() {
+        // The CH was built under Time; explicitly asking for Distance while
+        // using it must error instead of silently returning a time-shortest
+        // route for a distance-shortest request.
+        let app = build_app(test_state_with_ch());
+        let resp = app
+            .oneshot(get(
+                "/route?from=0.0,1.0&to=1.0,0.0&ch=true&metric=distance",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn route_accepts_a_matching_metric_with_ch() {
+        let app = build_app(test_state_with_ch());
+        let resp = app
+            .oneshot(get("/route?from=0.0,1.0&to=1.0,0.0&ch=true&metric=time"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn isochrone_returns_a_feature_collection() {
         let app = build_app(test_state());
         let resp = app
@@ -609,6 +744,20 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(text.contains(r#""type":"FeatureCollection""#), "{text}");
+    }
+
+    #[tokio::test]
+    async fn isochrone_caps_the_number_of_cutoffs() {
+        let app = build_app(test_state());
+        let minutes = (1..=MAX_ISOCHRONE_CUTOFFS + 1)
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let resp = app
+            .oneshot(get(&format!("/isochrone?from=0.0,1.0&minutes={minutes}")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -631,6 +780,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn matrix_caps_oversized_cell_product() {
+        // Origins alone stay within MAX_SEARCH_SOURCES, but origins ×
+        // destinations exceeds MAX_MATRIX_CELLS — previously only the
+        // origins count was checked, letting an uncapped destinations list
+        // blow up the response allocation from a small POST body.
+        let app = build_app(test_state());
+        let origins: Vec<[f64; 2]> = (0..MAX_SEARCH_SOURCES).map(|_| [0.0, 1.0]).collect();
+        let destinations: Vec<[f64; 2]> = (0..(MAX_MATRIX_CELLS / MAX_SEARCH_SOURCES + 1))
+            .map(|_| [1.0, 0.0])
+            .collect();
+        let body = json!({"origins": origins, "destinations": destinations});
+        let resp = app.oneshot(post_json("/matrix", body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn matrix_rejects_an_out_of_range_coordinate() {
+        // A huge-but-finite value sails through serde_json and previously
+        // reached the spatial index's grid arithmetic unchecked.
+        let app = build_app(test_state());
+        let body = json!({"origins": [[1e20, 1e20]], "destinations": [[1.0, 0.0]]});
+        let resp = app.oneshot(post_json("/matrix", body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn access_accepts_a_decay_parameter() {
         let app = build_app(test_state());
         let body = json!({
@@ -646,6 +821,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn access_rejects_non_positive_minutes() {
+        let app = build_app(test_state());
+        for minutes in [0.0, -5.0] {
+            let body = json!({
+                "demand": [[0.0, 1.0, 500.0]],
+                "supply": [[1.0, 0.0, 100.0]],
+                "minutes": minutes,
+            });
+            let resp = app
+                .clone()
+                .oneshot(post_json("/access", body))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "minutes={minutes}");
+        }
+    }
+
+    #[tokio::test]
     async fn access_rejects_an_unknown_decay() {
         let app = build_app(test_state());
         let body = json!({
@@ -653,6 +846,30 @@ mod tests {
             "supply": [[1.0, 0.0, 100.0]],
             "minutes": 30.0,
             "decay": "bogus",
+        });
+        let resp = app.oneshot(post_json("/access", body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn access_caps_oversized_cell_product() {
+        let app = build_app(test_state());
+        let supply: Vec<[f64; 3]> = (0..MAX_SEARCH_SOURCES).map(|_| [1.0, 0.0, 100.0]).collect();
+        let demand: Vec<[f64; 3]> = (0..(MAX_MATRIX_CELLS / MAX_SEARCH_SOURCES + 1))
+            .map(|_| [0.0, 1.0, 500.0])
+            .collect();
+        let body = json!({"demand": demand, "supply": supply, "minutes": 30.0});
+        let resp = app.oneshot(post_json("/access", body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn access_rejects_an_out_of_range_coordinate() {
+        let app = build_app(test_state());
+        let body = json!({
+            "demand": [[0.0, 1.0, 500.0]],
+            "supply": [[1e20, 1e20, 100.0]],
+            "minutes": 30.0,
         });
         let resp = app.oneshot(post_json("/access", body)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);

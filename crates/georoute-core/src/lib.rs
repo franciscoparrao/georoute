@@ -58,10 +58,17 @@ pub fn endpoint_node(idx: &SpatialIndex, snap: &Snap) -> u32 {
 /// [`algo::route_snapped`]'s segment-endpoint seeding.
 pub fn endpoint_seed(g: &Graph, idx: &SpatialIndex, snap: &Snap) -> (u32, f64) {
     let seg = idx.segment(snap.seg);
-    let (node, along_m) = if snap.t <= 0.5 {
-        (seg.u, snap.t * f64::from(seg.len_m))
+    // The physical length of the segment doesn't depend on travel direction;
+    // fall back to whichever direction's edge actually exists.
+    let len_m = if seg.fwd.is_some() {
+        seg.fwd_len_m
     } else {
-        (seg.v, (1.0 - snap.t) * f64::from(seg.len_m))
+        seg.rev_len_m
+    };
+    let (node, along_m) = if snap.t <= 0.5 {
+        (seg.u, snap.t * f64::from(len_m))
+    } else {
+        (seg.v, (1.0 - snap.t) * f64::from(len_m))
     };
     (node, (snap.dist_m + along_m) / g.max_speed_mps())
 }
@@ -82,6 +89,7 @@ pub fn path_from_nodes(
     dest: &Snap,
     seeds: &[algo::Endpoint],
     targets: &[algo::Endpoint],
+    metric: algo::Metric,
     nodes: &[u32],
 ) -> Path {
     let seed_node = nodes.first().copied().unwrap_or(0);
@@ -92,8 +100,12 @@ pub fn path_from_nodes(
         dest,
         seeds,
         targets,
+        metric,
         algo::SearchOut {
             nodes: nodes.to_vec(),
+            // A CH node-based path only has nodes, no edge ids — `finish`
+            // falls back to node adjacency, disambiguated by `metric`.
+            edges: Vec::new(),
             seed_node,
             target_node,
         },

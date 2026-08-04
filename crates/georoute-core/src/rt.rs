@@ -75,8 +75,8 @@ fn parse_trip_descriptor(b: &[u8], tu: &mut TripUpdate) {
     for (field, val) in Fields::new(b) {
         match (field, val) {
             (1, Val::Bytes(id)) => tu.trip_id = String::from_utf8_lossy(id).into_owned(),
-            // schedule_relationship = 3 (CANCELED) per the enum.
-            (5, Val::Varint(3)) => tu.canceled = true,
+            // TripDescriptor.schedule_relationship = 4; CANCELED = 3 per the enum.
+            (4, Val::Varint(3)) => tu.canceled = true,
             _ => {}
         }
     }
@@ -255,7 +255,7 @@ mod tests {
     fn decodes_a_cancellation() {
         let mut td = Vec::new();
         bfield(1, b"T9", &mut td);
-        vfield(5, 3, &mut td); // CANCELED
+        vfield(4, 3, &mut td); // schedule_relationship = CANCELED
         let mut tu = Vec::new();
         bfield(1, &td, &mut tu);
         let mut ent = Vec::new();

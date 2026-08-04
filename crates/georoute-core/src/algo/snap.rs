@@ -79,7 +79,7 @@ pub fn route_snapped(
         node_search(g, &seeds, &targets, dest.point, use_heuristic, metric)
     }?;
 
-    Some(finish(g, origin, dest, &seeds, &targets, out))
+    Some(finish(g, origin, dest, &seeds, &targets, metric, out))
 }
 
 /// Direct route when origin and destination lie on one segment.
@@ -90,9 +90,9 @@ fn same_segment(idx: &SpatialIndex, origin: &Snap, dest: &Snap) -> Option<Path> 
     let s = idx.segment(origin.seg);
     let dt = dest.t - origin.t;
     let (time, len) = if dt >= 0.0 && s.fwd.is_some() {
-        (dt * s.fwd_time as f64, dt * s.len_m as f64)
+        (dt * s.fwd_time as f64, dt * s.fwd_len_m as f64)
     } else if dt < 0.0 && s.rev.is_some() {
-        (-dt * s.rev_time as f64, -dt * s.len_m as f64)
+        (-dt * s.rev_time as f64, -dt * s.rev_len_m as f64)
     } else {
         return None; // one-way the wrong direction: fall back to search
     };
@@ -111,13 +111,19 @@ fn same_segment(idx: &SpatialIndex, origin: &Snap, dest: &Snap) -> Option<Path> 
 /// at zero cost.
 pub fn seeds_for(idx: &SpatialIndex, origin: &Snap) -> Vec<Endpoint> {
     let s = idx.segment(origin.seg);
-    let (t, len) = (origin.t, s.len_m as f64);
+    let t = origin.t;
     let mut v = Vec::new();
     if s.fwd.is_some() {
-        v.push((s.v, (1.0 - t) * s.fwd_time as f64, (1.0 - t) * len)); // toward v
+        // toward v
+        v.push((
+            s.v,
+            (1.0 - t) * s.fwd_time as f64,
+            (1.0 - t) * s.fwd_len_m as f64,
+        ));
     }
     if s.rev.is_some() {
-        v.push((s.u, t * s.rev_time as f64, t * len)); // toward u
+        // toward u
+        v.push((s.u, t * s.rev_time as f64, t * s.rev_len_m as f64));
     }
     v
 }
@@ -126,13 +132,19 @@ pub fn seeds_for(idx: &SpatialIndex, origin: &Snap) -> Vec<Endpoint> {
 /// See [`seeds_for`].
 pub fn targets_for(idx: &SpatialIndex, dest: &Snap) -> Vec<Endpoint> {
     let s = idx.segment(dest.seg);
-    let (t, len) = (dest.t, s.len_m as f64);
+    let t = dest.t;
     let mut v = Vec::new();
     if s.fwd.is_some() {
-        v.push((s.u, t * s.fwd_time as f64, t * len)); // reach u, go forward to point
+        // reach u, go forward to point
+        v.push((s.u, t * s.fwd_time as f64, t * s.fwd_len_m as f64));
     }
     if s.rev.is_some() {
-        v.push((s.v, (1.0 - t) * s.rev_time as f64, (1.0 - t) * len)); // reach v, go back
+        // reach v, go back
+        v.push((
+            s.v,
+            (1.0 - t) * s.rev_time as f64,
+            (1.0 - t) * s.rev_len_m as f64,
+        ));
     }
     v
 }
@@ -140,8 +152,19 @@ pub fn targets_for(idx: &SpatialIndex, dest: &Snap) -> Vec<Endpoint> {
 /// Common search output: the interior node path and chosen seed/target nodes.
 /// Public so other searches over segment-snapped endpoints (e.g. a CH query)
 /// can hand their own result to [`finish`] and get the same accounting.
+///
+/// `edges[i]` must be the edge actually traversed from `nodes[i]` to
+/// `nodes[i+1]` (so `edges.len() == nodes.len().saturating_sub(1)`) whenever
+/// the caller's search tracked it — [`finish`] sums time/length by edge id
+/// directly, rather than re-deriving the edge from node adjacency, which
+/// picks the wrong edge when two nodes are joined by more than one directed
+/// edge (parallel OSM ways). Pass an empty `edges` only when the caller has
+/// no edge ids to give (e.g. a CH node-based path, which only has nodes);
+/// `finish` then falls back to node adjacency, disambiguating parallel edges
+/// by minimum weight under `metric` instead of taking the first match.
 pub struct SearchOut {
     pub nodes: Vec<u32>,
+    pub edges: Vec<u32>,
     pub seed_node: u32,
     pub target_node: u32,
 }
@@ -156,6 +179,7 @@ pub fn finish(
     dest: &Snap,
     seeds: &[Endpoint],
     targets: &[Endpoint],
+    metric: Metric,
     out: SearchOut,
 ) -> Path {
     let (seed_t, seed_l) = seeds
@@ -171,10 +195,21 @@ pub fn finish(
 
     let mut time = seed_t + tgt_t;
     let mut length = seed_l + tgt_l;
-    for w in out.nodes.windows(2) {
-        if let Some(e) = g.neighbors(w[0]).find(|e| e.to == w[1]) {
-            time += e.time_s as f64;
-            length += e.length_m as f64;
+    if out.edges.len() == out.nodes.len().saturating_sub(1) && !out.edges.is_empty() {
+        for &e in &out.edges {
+            time += g.edge_time(e as usize) as f64;
+            length += g.edge_length(e as usize) as f64;
+        }
+    } else {
+        for w in out.nodes.windows(2) {
+            if let Some(e) = g.neighbors(w[0]).filter(|e| e.to == w[1]).min_by(|a, b| {
+                metric
+                    .weight(a.time_s, a.length_m)
+                    .total_cmp(&metric.weight(b.time_s, b.length_m))
+            }) {
+                time += e.time_s as f64;
+                length += e.length_m as f64;
+            }
         }
     }
     let mut geom = Vec::with_capacity(out.nodes.len() + 2);
@@ -252,6 +287,10 @@ fn node_search(
 
     let mut dist = vec![f64::INFINITY; n];
     let mut prev = vec![u32::MAX; n];
+    // Edge actually relaxed to reach this node, so reconstruction can sum
+    // time/length by edge id instead of re-deriving it from node adjacency
+    // (ambiguous when two nodes are joined by more than one directed edge).
+    let mut prev_edge = vec![u32::MAX; n];
     let mut heap = BinaryHeap::new();
     for e in seeds {
         let c = seed_cost(e);
@@ -281,15 +320,17 @@ fn node_search(
             best = cost + off;
             best_node = node;
         }
-        for edge in g.neighbors(node) {
-            let nc = cost + metric.weight(edge.time_s, edge.length_m);
-            if nc < dist[edge.to as usize] {
-                dist[edge.to as usize] = nc;
-                prev[edge.to as usize] = node;
+        for e in g.out_edges(node) {
+            let to = g.edge_target(e);
+            let nc = cost + metric.weight(g.edge_time(e), g.edge_length(e));
+            if nc < dist[to as usize] {
+                dist[to as usize] = nc;
+                prev[to as usize] = node;
+                prev_edge[to as usize] = e as u32;
                 heap.push(St {
-                    key: nc + h(edge.to),
+                    key: nc + h(to),
                     cost: nc,
-                    id: edge.to,
+                    id: to,
                 });
             }
         }
@@ -299,16 +340,20 @@ fn node_search(
     }
 
     let mut nodes = vec![best_node];
+    let mut edges = Vec::new();
     let mut cur = best_node;
     while prev[cur as usize] != u32::MAX {
+        edges.push(prev_edge[cur as usize]);
         cur = prev[cur as usize];
         nodes.push(cur);
     }
     nodes.reverse();
+    edges.reverse();
     Some(SearchOut {
         seed_node: nodes[0],
         target_node: best_node,
         nodes,
+        edges,
     })
 }
 
@@ -379,7 +424,9 @@ fn turn_search(
         }
         let from_way = g.edge_way(edge);
         for f in g.out_edges(via) {
-            if restr.forbids(via, from_way, g.edge_way(f)) {
+            let to_way = g.edge_way(f);
+            let is_reversal = from_way == to_way && g.edge_target(f) == g.edge_source(edge);
+            if restr.forbids(via, from_way, to_way, is_reversal) {
                 continue;
             }
             let nc = cost + edge_w(f);
@@ -398,6 +445,7 @@ fn turn_search(
     if best_seed != u32::MAX && best_edge == u32::MAX {
         return Some(SearchOut {
             nodes: vec![best_seed],
+            edges: Vec::new(),
             seed_node: best_seed,
             target_node: best_seed,
         });
@@ -424,6 +472,7 @@ fn turn_search(
         seed_node,
         target_node,
         nodes,
+        edges: edges.into_iter().map(|e| e as u32).collect(),
     })
 }
 
@@ -511,5 +560,37 @@ mod tests {
         assert!(short.length_m < fast.length_m);
         assert!(fast.length_m > 150.0); // through A (≈200 + stubs)
         assert!(short.length_m < 60.0); // through B (≈20 + stubs)
+    }
+
+    #[test]
+    fn parallel_interior_edge_reports_the_traversed_edge_not_the_first_csr_match() {
+        // Two OSM ways between the same node pair in the interior of the
+        // route (a service road paralleling a main road): a slow/long edge
+        // inserted first, then a fast/short one. Reconstruction must sum the
+        // edge the search actually traversed (the fast one), not whichever
+        // parallel edge happens to come first in CSR order.
+        use crate::graph::{Graph, RawEdge};
+        let coords = vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]];
+        let osm_ids = vec![0, 1, 2, 3];
+        let edges = vec![
+            RawEdge::new(0, 1, 1.0, 10.0, 0),
+            RawEdge::new(1, 0, 1.0, 10.0, 0),
+            RawEdge::new(1, 2, 100.0, 1000.0, 1), // slow/long, inserted first
+            RawEdge::new(1, 2, 1.0, 10.0, 2),     // fast/short
+            RawEdge::new(2, 1, 1.0, 10.0, 2),
+            RawEdge::new(2, 3, 1.0, 10.0, 3),
+            RawEdge::new(3, 2, 1.0, 10.0, 3),
+        ];
+        let g = Graph::from_edges(coords, osm_ids, edges, "t".into());
+        let idx = SpatialIndex::build(&g);
+        let o = idx.snap([0.5, 0.0]).unwrap(); // mid of 0-1
+        let d = idx.snap([2.5, 0.0]).unwrap(); // mid of 2-3
+        let p = route_snapped(&g, &idx, &o, &d, false, false, Metric::Time).unwrap();
+        // 0.5 (partial 0->1) + 1.0 (fast 1->2) + 0.5 (partial 2->3) = 2.0.
+        // The old node-adjacency re-lookup would have picked the slow parallel
+        // edge (time=100) purely because it was inserted first, reporting
+        // ~101.0 instead.
+        assert!((p.time_s - 2.0).abs() < 1e-6, "time_s={}", p.time_s);
+        assert!((p.length_m - 20.0).abs() < 1e-6, "length_m={}", p.length_m);
     }
 }

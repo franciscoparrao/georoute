@@ -441,12 +441,25 @@ impl Timetable {
             stop_index.insert(s.id.clone(), i as u32);
         }
 
-        let active = active_services(dir, date)?;
+        let active_today = active_services(dir, date)?;
+        // A service active only on the previous calendar day still
+        // contributes trips that spill past midnight onto `date`'s clock
+        // (GTFS represents an after-midnight departure as e.g. `25:30:00`
+        // under the *previous* day's service_id) — without this, an early
+        // morning query silently misses every night-bus/late-service trip.
+        let active_yesterday = active_services(dir, prev_day(date))?;
         let trip_service = read_trip_services(dir)?; // trip_id -> service_id
         let frequencies = read_frequencies(dir)?;
         // Gather active trips' stop sequences (frequency-based ones already
         // materialized into concrete per-headway trips by `read_stop_times`).
-        let trips = read_stop_times(dir, &stop_index, &trip_service, &active, &frequencies)?;
+        let trips = read_stop_times(
+            dir,
+            &stop_index,
+            &trip_service,
+            &active_today,
+            &active_yesterday,
+            &frequencies,
+        )?;
 
         // Group trips with identical stop sequence into RAPTOR routes.
         let mut groups: HashMap<Vec<u32>, Vec<(String, Vec<StopEvent>)>> = HashMap::new();
@@ -502,9 +515,15 @@ impl Timetable {
     /// `gtfs-rt` feature and trips that carry their GTFS `trip_id` (i.e. a
     /// timetable built with [`from_gtfs`](Self::from_gtfs)).
     ///
-    /// In the rare case a delay makes trips overtake within a route, the route
-    /// is re-sorted by first-stop departure; a residual overtaking can only make
-    /// a query mildly conservative, never incorrect.
+    /// A delay can make trips overtake within a route: re-sorting by
+    /// first-stop departure alone only restores a valid order *there* —
+    /// `earliest_trip`'s binary search needs every stop's departures sorted,
+    /// and an update targeting stops after the first one can reorder trips
+    /// further down the route without touching their order at stop 0. So
+    /// after re-sorting, any dirty route is checked for residual overtaking
+    /// at later stops and split into maximal non-overtaking sub-routes —
+    /// the same discipline [`from_gtfs`](Self::from_gtfs) applies at build
+    /// time for express-vs-local services sharing a stop pattern.
     #[cfg(feature = "gtfs-rt")]
     pub fn apply_realtime(&mut self, feed_bytes: &[u8]) -> usize {
         let updates = crate::rt::parse_feed(feed_bytes);
@@ -573,10 +592,66 @@ impl Timetable {
                 }
             }
         }
+        self.resplit_dirty_routes(dirty);
+        applied
+    }
+
+    /// Re-sort each dirty route by first-stop departure, then split off any
+    /// residual overtaking at later stops into its own [`Route`] — see
+    /// [`apply_realtime`](Self::apply_realtime)'s doc comment. Every split
+    /// shares the original's stop sequence, so `stop_routes` grows an extra
+    /// `(new_route, pos)` entry per stop for each split-off route instead of
+    /// needing to touch the position values themselves.
+    #[cfg(feature = "gtfs-rt")]
+    fn resplit_dirty_routes(&mut self, dirty: std::collections::HashSet<usize>) {
         for ri in dirty {
             self.routes[ri].resort();
+            let n_stops = self.routes[ri].n_stops;
+            let nt = self.routes[ri].n_trips();
+            let trip_list: Vec<((), Vec<StopEvent>)> = (0..nt)
+                .map(|t| ((), (0..n_stops).map(|p| self.routes[ri].ev(t, p)).collect()))
+                .collect();
+            let groups = split_overtaking_groups(&trip_list);
+            if groups.len() <= 1 {
+                continue; // resort() alone already restored a valid order
+            }
+            let stops = self.routes[ri].stops.clone();
+            let has_skip = !self.routes[ri].skip.is_empty();
+            let mut split_routes: Vec<Route> = groups
+                .into_iter()
+                .map(|range| {
+                    let mut events = Vec::with_capacity(range.len() * n_stops);
+                    let mut trip_ids = Vec::with_capacity(range.len());
+                    let mut skip = Vec::new();
+                    if has_skip {
+                        skip = Vec::with_capacity(range.len() * n_stops);
+                    }
+                    for t in range {
+                        let base = t * n_stops;
+                        events.extend_from_slice(&self.routes[ri].events[base..base + n_stops]);
+                        trip_ids.push(self.routes[ri].trip_ids[t].clone());
+                        if has_skip {
+                            skip.extend_from_slice(&self.routes[ri].skip[base..base + n_stops]);
+                        }
+                    }
+                    Route {
+                        stops: stops.clone(),
+                        n_stops,
+                        events,
+                        trip_ids,
+                        skip,
+                    }
+                })
+                .collect();
+            self.routes[ri] = split_routes.remove(0);
+            for new_route in split_routes {
+                let new_ri = self.routes.len() as u32;
+                for (pos, &s) in new_route.stops.iter().enumerate() {
+                    self.stop_routes[s as usize].push((new_ri, pos as u32));
+                }
+                self.routes.push(new_route);
+            }
         }
-        applied
     }
 }
 
@@ -754,7 +829,8 @@ fn read_stop_times(
     dir: &Path,
     stop_index: &HashMap<String, u32>,
     trip_service: &HashMap<String, String>,
-    active: &std::collections::HashSet<String>,
+    active_today: &std::collections::HashSet<String>,
+    active_yesterday: &std::collections::HashSet<String>,
     frequencies: &FrequencyBlocks,
 ) -> Result<Vec<ActiveTrip>, GtfsError> {
     let (mut rdr, ix) = open(
@@ -782,16 +858,17 @@ fn read_stop_times(
     let pickup_ix = find("pickup_type");
     let dropoff_ix = find("drop_off_type");
 
-    // Accumulate per-trip rows; only keep trips whose service is active.
+    // Accumulate per-trip rows; keep trips whose service is active today
+    // outright, and yesterday-active ones provisionally — the latter are
+    // pruned per-trip below unless they actually spill past midnight.
     let mut by_trip: HashMap<String, Vec<(i32, u32, StopEvent)>> = HashMap::new();
     for rec in rdr.records() {
         let rec = rec.map_err(|e| GtfsError::Csv("stop_times.txt".into(), e))?;
         let trip = rec.get(ix[0]).unwrap_or("");
-        let active_here = trip_service
+        let relevant = trip_service
             .get(trip)
-            .map(|s| active.contains(s))
-            .unwrap_or(false);
-        if !active_here {
+            .is_some_and(|s| active_today.contains(s) || active_yesterday.contains(s));
+        if !relevant {
             continue;
         }
         let (Some(arr), Some(dep)) = (
@@ -833,6 +910,19 @@ fn read_stop_times(
         if rows.len() < 2 {
             continue;
         }
+        let is_today = trip_service
+            .get(&trip)
+            .is_some_and(|s| active_today.contains(s));
+        if !is_today {
+            // Only active yesterday: this trip counts toward `date` only if
+            // it actually spills past midnight (raw GTFS time ≥ 24:00:00).
+            // Otherwise it's yesterday's ordinary daytime trip, already
+            // covered by querying yesterday's own timetable.
+            let spills_over = rows.iter().any(|r| r.2.arr >= 86400 || r.2.dep >= 86400);
+            if !spills_over {
+                continue;
+            }
+        }
         let stops: Vec<u32> = rows.iter().map(|r| r.1).collect();
         let template: Vec<StopEvent> = rows.iter().map(|r| r.2).collect();
         // A frequency-based trip is a template: stop_times only fixes the
@@ -843,9 +933,12 @@ fn read_stop_times(
         match frequencies.get(&trip) {
             Some(blocks) => {
                 let t0 = template[0].dep;
+                // Per-trip, not per-block: a trip with two frequency blocks
+                // (e.g. an AM and a PM peak, common in real feeds) must not
+                // mint the same synthetic id twice.
+                let mut n = 0u32;
                 for &(start, end, headway) in blocks {
                     let mut departure = start;
-                    let mut n = 0u32;
                     while departure < end {
                         let offset = departure - t0;
                         let events = template
@@ -1031,6 +1124,30 @@ fn active_services(dir: &Path, date: i32) -> Result<std::collections::HashSet<St
     }
 
     Ok(active)
+}
+
+/// The calendar day before `date` (`YYYYMMDD`), handling month/year
+/// boundaries and leap years without a date-library dependency.
+fn prev_day(date: i32) -> i32 {
+    let (y, m, d) = (date / 10000, (date / 100) % 100, date % 100);
+    if d > 1 {
+        return y * 10000 + m * 100 + (d - 1);
+    }
+    let (y, m) = if m > 1 { (y, m - 1) } else { (y - 1, 12) };
+    let is_leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in_month = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => unreachable!(),
+    };
+    y * 10000 + m * 100 + days_in_month
 }
 
 /// Day of week for a `YYYYMMDD` date, 0 = Monday … 6 = Sunday (Sakamoto).
@@ -1290,10 +1407,86 @@ mod tests {
         assert_eq!(arr[2], INF, "C depends on alighting T1 at B");
     }
 
+    #[cfg(feature = "gtfs-rt")]
+    #[test]
+    fn realtime_update_past_stop_zero_splits_the_route_instead_of_leaving_it_unsorted() {
+        // T1 and T2 share a stop pattern A->B->C, non-overtaking as
+        // scheduled: T1 08:00/08:10/08:20, T2 08:05/08:15/08:25 (300s behind
+        // throughout) -- one Route, trips ordered [T1, T2].
+        let stops = vec![
+            stop("A", 0.0, 0.0),
+            stop("B", 1.0, 0.0),
+            stop("C", 2.0, 0.0),
+        ];
+        let mut tt = make(
+            vec![(
+                vec![0, 1, 2],
+                vec![
+                    vec![ev(28800, 28800), ev(29400, 29400), ev(30000, 30000)], // T1
+                    vec![ev(29100, 29100), ev(29700, 29700), ev(30300, 30300)], // T2
+                ],
+            )],
+            stops,
+        );
+        tt.routes[0].trip_ids[0] = "T1".into();
+        tt.routes[0].trip_ids[1] = "T2".into();
+        assert_eq!(tt.num_routes(), 1);
+
+        // RT update: T2's departure at B moves to 08:08 (29280), ahead of
+        // T1's untouched 08:10 (29400) departure there -- a real overtaking,
+        // not just a same-stop-0 reorder. The delay propagates to C too
+        // (08:25 -> 29880), same mechanism as `realtime_delay_shifts_arrival`.
+        let feed = {
+            use enc::{bfield as bf, vfield as vf};
+            let mut dep = Vec::new();
+            vf(2, 29280, &mut dep); // absolute departure time at B
+            let mut stu = Vec::new();
+            bf(4, b"B", &mut stu);
+            bf(3, &dep, &mut stu);
+            let mut td = Vec::new();
+            bf(1, b"T2", &mut td);
+            let mut tu = Vec::new();
+            bf(1, &td, &mut tu);
+            bf(2, &stu, &mut tu);
+            let mut ent = Vec::new();
+            bf(3, &tu, &mut ent);
+            let mut feed = Vec::new();
+            bf(2, &ent, &mut feed);
+            feed
+        };
+        let applied = tt.apply_realtime(&feed);
+        assert_eq!(applied, 1);
+
+        // T2 now genuinely overtakes T1 at B and C: resorting by stop-0
+        // departure alone can't fix this (stop 0 is untouched), so the route
+        // must split into one non-overtaking Route per trip.
+        assert_eq!(tt.num_routes(), 2);
+
+        // A rider arriving at B at 08:15:50 (29350) -- after T2's new 08:08
+        // departure but before T1's untouched 08:10 one -- must still be
+        // able to board T1 and reach C at 08:20 (30000). Before this fix,
+        // the single unsplit route left B's per-trip departures unsorted
+        // ([T1=29400, T2=29280]); `earliest_trip`'s binary search over that
+        // array incorrectly returned "unreachable" for this exact query
+        // time, even though T1 was clearly still boardable.
+        let b = tt.stop_by_id("B").unwrap();
+        let c = tt.stop_by_id("C").unwrap();
+        assert_eq!(tt.raptor(&[(b, 29350)], 1, INF)[c as usize], 30000);
+    }
+
     #[test]
     fn weekday_sakamoto() {
         assert_eq!(weekday_mon0(20260629), 0); // 2026-06-29 is a Monday
         assert_eq!(weekday_mon0(20260628), 6); // Sunday
+    }
+
+    #[test]
+    fn prev_day_handles_month_year_and_leap_boundaries() {
+        assert_eq!(prev_day(20260630), 20260629); // plain
+        assert_eq!(prev_day(20260701), 20260630); // month boundary (30-day)
+        assert_eq!(prev_day(20260301), 20260228); // Feb boundary, non-leap 2026
+        assert_eq!(prev_day(20240301), 20240229); // Feb boundary, leap 2024
+        assert_eq!(prev_day(20260101), 20251231); // year boundary
     }
 
     // --- M5/M6: real GTFS-directory-backed tests ----------------------------
@@ -1412,6 +1605,91 @@ S1,1,1,1,1,1,1,1,20260101,20261231
         // arriving B at 08:15 (5 min template travel time preserved).
         let arr = tt.raptor(&[(a, 8 * 3600 + 60)], 1, INF);
         assert_eq!(arr[b as usize], 8 * 3600 + 15 * 60);
+    }
+
+    #[test]
+    fn frequencies_txt_gives_each_materialized_trip_a_unique_id_across_blocks() {
+        // Two frequency blocks for the same trip (an AM and a PM peak, common
+        // in real feeds): the synthetic id suffix counter must not reset per
+        // block, or the second block's departures collide with the first's.
+        let dir = write_gtfs(&[
+            (
+                "stops.txt",
+                "stop_id,stop_name,stop_lat,stop_lon\nA,A,0.0,0.0\nB,B,0.0,0.005\n",
+            ),
+            ("trips.txt", "trip_id,service_id\nF1,S1\n"),
+            ("calendar.txt", CALENDAR_ALWAYS),
+            (
+                "stop_times.txt",
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+                 F1,00:00:00,00:00:00,A,1\nF1,00:05:00,00:05:00,B,2\n",
+            ),
+            (
+                "frequencies.txt",
+                "trip_id,start_time,end_time,headway_secs\n\
+                 F1,08:00:00,08:20:00,600\nF1,17:00:00,17:20:00,600\n",
+            ),
+        ]);
+
+        let tt = Timetable::from_gtfs(&dir, 20260629, 50.0).unwrap();
+        assert_eq!(tt.num_trips(), 4, "2 departures per block × 2 blocks");
+
+        let all_ids: Vec<&String> = tt.routes.iter().flat_map(|r| r.trip_ids.iter()).collect();
+        let mut unique = all_ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            all_ids.len(),
+            "duplicate synthetic trip ids: {all_ids:?}"
+        );
+    }
+
+    #[test]
+    fn after_midnight_trips_from_yesterdays_service_are_included() {
+        // S_night runs only on Sunday (2026-06-28). Querying Monday
+        // (2026-06-29, per `weekday_sakamoto` above) must still pick up its
+        // after-midnight trip N1 (25:00->25:30, i.e. 01:00->01:30 Monday),
+        // since that's when it actually operates -- but NOT its ordinary
+        // Sunday-daytime trip D1 (08:00->08:10), which belongs to Sunday.
+        let sunday_only = "\
+service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+S_night,0,0,0,0,0,0,1,20260101,20261231
+";
+        let dir = write_gtfs(&[
+            (
+                "stops.txt",
+                "stop_id,stop_name,stop_lat,stop_lon\nA,A,0.0,0.0\nB,B,0.0,0.005\n",
+            ),
+            ("trips.txt", "trip_id,service_id\nN1,S_night\nD1,S_night\n"),
+            ("calendar.txt", sunday_only),
+            (
+                "stop_times.txt",
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+                 N1,25:00:00,25:00:00,A,1\nN1,25:30:00,25:30:00,B,2\n\
+                 D1,08:00:00,08:00:00,A,1\nD1,08:10:00,08:10:00,B,2\n",
+            ),
+        ]);
+
+        // Querying Monday: S_night isn't active on Monday itself, but N1
+        // spills over from Sunday night, so it must still show up.
+        let monday = Timetable::from_gtfs(&dir, 20260629, 50.0).unwrap();
+        assert_eq!(
+            monday.num_trips(),
+            1,
+            "only the after-midnight spillover trip, not the Sunday daytime one"
+        );
+        let a = monday.stop_by_id("A").unwrap();
+        let b = monday.stop_by_id("B").unwrap();
+        assert_eq!(
+            monday.raptor(&[(a, 25 * 3600)], 1, INF)[b as usize],
+            25 * 3600 + 30 * 60,
+            "01:00 Monday must catch the 25:00 (01:00) departure and arrive 25:30 (01:30)"
+        );
+
+        // Querying Sunday itself: both trips are Sunday's, in full.
+        let sunday = Timetable::from_gtfs(&dir, 20260628, 50.0).unwrap();
+        assert_eq!(sunday.num_trips(), 2);
     }
 
     #[test]

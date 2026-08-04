@@ -17,3 +17,10 @@ Cargo.lock.bak
 /data/santiago_dist*
 /data/car_distance.lua
 /data/*.pb
+
+# Paper en revisión (double-anonymized) + dataset real del estudio: no
+# publicar hasta decidir el Data Availability statement (ver paper/main.tex).
+/paper/
+/docs/acceso-salud-rm.html
+/data/rm_hospitales.csv
+/data/rm_manzanas.csv

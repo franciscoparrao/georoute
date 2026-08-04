@@ -13,19 +13,30 @@ use crate::graph::Graph;
 
 /// An undirected road segment joining two graph nodes, with the directed edge
 /// ids (and times) available in each direction. `u < v` by construction.
+///
+/// Length is tracked per direction rather than once for the segment: two
+/// parallel OSM ways sharing both endpoint nodes (a service road next to a
+/// main road, a one-way couplet, ...) can legitimately have different
+/// lengths for `fwd` and `rev`, and each must be paired with the edge it
+/// actually came from.
 #[derive(Debug, Clone)]
 pub struct RoadSegment {
     pub u: u32,
     pub v: u32,
     pub cu: [f64; 2],
     pub cv: [f64; 2],
-    pub len_m: f32,
-    /// Directed edge id `u → v`, if that direction is traversable.
+    /// Directed edge id `u → v`, if that direction is traversable. When more
+    /// than one edge exists in this direction (parallel ways sharing both
+    /// endpoints), the fastest one wins.
     pub fwd: Option<u32>,
-    /// Directed edge id `v → u`, if that direction is traversable.
+    /// Directed edge id `v → u`, if that direction is traversable. See `fwd`.
     pub rev: Option<u32>,
     pub fwd_time: f32,
     pub rev_time: f32,
+    /// Length in meters of the edge backing `fwd`.
+    pub fwd_len_m: f32,
+    /// Length in meters of the edge backing `rev`.
+    pub rev_len_m: f32,
 }
 
 /// Result of snapping a query point onto the network.
@@ -66,21 +77,31 @@ impl SpatialIndex {
                         v,
                         cu: g.coord(u),
                         cv: g.coord(v),
-                        len_m: g.edge_length(e),
                         fwd: None,
                         rev: None,
                         fwd_time: 0.0,
                         rev_time: 0.0,
+                        fwd_len_m: 0.0,
+                        rev_len_m: 0.0,
                     });
                     segs.len() - 1
                 });
                 let seg = &mut segs[idx];
+                let t = g.edge_time(e);
+                // Two OSM ways can share both endpoint nodes (a parallel
+                // service road, a one-way couplet): keep the faster edge for
+                // this direction instead of whichever was processed last, and
+                // always pair its time with its own length.
                 if node == u {
-                    seg.fwd = Some(e as u32);
-                    seg.fwd_time = g.edge_time(e);
-                } else {
+                    if seg.fwd.is_none() || t < seg.fwd_time {
+                        seg.fwd = Some(e as u32);
+                        seg.fwd_time = t;
+                        seg.fwd_len_m = g.edge_length(e);
+                    }
+                } else if seg.rev.is_none() || t < seg.rev_time {
                     seg.rev = Some(e as u32);
-                    seg.rev_time = g.edge_time(e);
+                    seg.rev_time = t;
+                    seg.rev_len_m = g.edge_length(e);
                 }
             }
         }
@@ -249,5 +270,28 @@ mod tests {
             let s = idx.segment(i);
             assert!(s.fwd.is_some() && s.rev.is_some());
         }
+    }
+
+    #[test]
+    fn parallel_directed_edges_keep_the_faster_one_with_its_own_length() {
+        use crate::graph::{Graph, RawEdge};
+        // Two OSM ways between the same node pair (e.g. a service road
+        // paralleling a main road): a slow/long edge processed first, then a
+        // fast/short one. The index must not silently pick the slow one just
+        // because it was inserted first, nor pair its time with the other
+        // edge's length.
+        let coords = vec![[0.0, 0.0], [1.0, 0.0]];
+        let osm_ids = vec![0, 1];
+        let edges = vec![
+            RawEdge::new(0, 1, 50.0, 500.0, 0),
+            RawEdge::new(0, 1, 5.0, 50.0, 1),
+        ];
+        let g = Graph::from_edges(coords, osm_ids, edges, "t".into());
+        let idx = SpatialIndex::build(&g);
+        assert_eq!(idx.len(), 1);
+        let seg = idx.segment(0);
+        assert_eq!((seg.u, seg.v), (0, 1));
+        assert_eq!(seg.fwd_time, 5.0);
+        assert_eq!(seg.fwd_len_m, 50.0);
     }
 }

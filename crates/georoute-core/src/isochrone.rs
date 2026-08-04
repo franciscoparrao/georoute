@@ -46,22 +46,37 @@ pub fn isochrones(g: &Graph, src: u32, cutoffs_s: &[f64]) -> Vec<Isochrone> {
 /// Render isochrones as a GeoJSON `FeatureCollection` string. Each feature is a
 /// `Polygon` with a `minutes` property; features are emitted largest-first so
 /// smaller bands draw on top.
+///
+/// A ring needs at least 3 distinct points plus the closing repeat (4 total)
+/// to bound any area — `convex_hull` returns fewer for 0/1/2 reachable nodes,
+/// and collapses to the same degenerate 2-point case when every reachable
+/// node is exactly collinear (common for the smallest, tightest band, more so
+/// after grade-2 chain compaction thinned the vertex set). Emitting that
+/// straight into a `Polygon` would violate RFC 7946 §3.1.6; such a band gets
+/// `null` geometry instead, keeping its `minutes`/`reached_nodes` properties.
 pub fn isochrones_to_geojson(isos: &[Isochrone]) -> String {
     let mut features = Vec::new();
     let mut sorted: Vec<&Isochrone> = isos.iter().collect();
     sorted.sort_by(|a, b| b.cutoff_s.total_cmp(&a.cutoff_s));
 
     for iso in sorted {
-        let coords: Vec<String> = iso
-            .ring
-            .iter()
-            .map(|p| format!("[{:.6},{:.6}]", p[0], p[1]))
-            .collect();
+        let geometry = if iso.ring.len() < 4 {
+            "null".to_string()
+        } else {
+            let coords: Vec<String> = iso
+                .ring
+                .iter()
+                .map(|p| format!("[{:.6},{:.6}]", p[0], p[1]))
+                .collect();
+            format!(
+                r#"{{"type":"Polygon","coordinates":[[{}]]}}"#,
+                coords.join(",")
+            )
+        };
         features.push(format!(
-            r#"{{"type":"Feature","properties":{{"minutes":{:.2},"reached_nodes":{}}},"geometry":{{"type":"Polygon","coordinates":[[{}]]}}}}"#,
+            r#"{{"type":"Feature","properties":{{"minutes":{:.2},"reached_nodes":{}}},"geometry":{geometry}}}"#,
             iso.cutoff_s / 60.0,
             iso.reached_nodes,
-            coords.join(",")
         ));
     }
     format!(
@@ -92,5 +107,31 @@ mod tests {
         let gj = isochrones_to_geojson(&isos);
         assert!(gj.starts_with(r#"{"type":"FeatureCollection""#));
         assert!(gj.contains("Polygon"));
+    }
+
+    #[test]
+    fn degenerate_rings_get_null_geometry_instead_of_an_invalid_polygon() {
+        // 0, 1, 2, and 3-collinear reachable nodes all leave `convex_hull`
+        // with fewer than the 4 positions (3 distinct + closing repeat) a
+        // GeoJSON linear ring needs.
+        let degenerate = [
+            convex_hull(&[]),
+            convex_hull(&[[0.0, 0.0]]),
+            convex_hull(&[[0.0, 0.0], [1.0, 0.0]]),
+            convex_hull(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]), // 3 collinear nodes
+        ];
+        for ring in degenerate {
+            assert!(ring.len() < 4, "test setup: {ring:?}");
+            let iso = Isochrone {
+                cutoff_s: 60.0,
+                ring,
+                reached_nodes: 1,
+            };
+            let gj = isochrones_to_geojson(std::slice::from_ref(&iso));
+            assert!(gj.contains(r#""geometry":null"#), "{gj}");
+            assert!(!gj.contains("Polygon"), "{gj}");
+            // Properties must survive even without geometry.
+            assert!(gj.contains(r#""reached_nodes":1"#), "{gj}");
+        }
     }
 }

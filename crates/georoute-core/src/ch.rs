@@ -630,8 +630,6 @@ type BestRoute = (f64, Vec<u32>, (f64, f64), (f64, f64));
 #[derive(Serialize, Deserialize)]
 pub struct TurnCh {
     ch: Ch,
-    /// Source node of each original directed edge (expanded node → its tail).
-    edge_src: Vec<u32>,
     metric: Metric,
 }
 
@@ -655,20 +653,17 @@ impl TurnCh {
     /// Build a turn-aware CH from `g` under `metric`.
     pub fn build(g: &Graph, metric: Metric) -> TurnCh {
         let e_count = g.num_edges();
-        let mut edge_src = vec![0u32; e_count];
-        for node in 0..g.num_nodes() as u32 {
-            for e in g.out_edges(node) {
-                edge_src[e] = node;
-            }
-        }
         let restr = g.restrictions();
         // Expanded graph: node = original edge id; edge = permitted turn.
         let mut raw: Vec<RawEdge> = Vec::with_capacity(e_count * 2);
         for e in 0..e_count {
             let v = g.edge_target(e);
             let we = g.edge_way(e);
+            let src = g.edge_source(e);
             for f in g.out_edges(v) {
-                if restr.forbids(v, we, g.edge_way(f)) {
+                let wf = g.edge_way(f);
+                let is_reversal = we == wf && g.edge_target(f) == src;
+                if restr.forbids(v, we, wf, is_reversal) {
                     continue;
                 }
                 let w = metric.weight(g.edge_time(f), g.edge_length(f)) as f32;
@@ -679,11 +674,7 @@ impl TurnCh {
         let osm_ids: Vec<i64> = (0..e_count as i64).collect();
         let expanded = Graph::from_edges(coords, osm_ids, raw, "expanded".into());
         let ch = Ch::build(&expanded, Metric::Time); // weights already baked in
-        TurnCh {
-            ch,
-            edge_src,
-            metric,
-        }
+        TurnCh { ch, metric }
     }
 
     /// Snapped turn-aware route between two projected points, or `None`.
@@ -703,9 +694,9 @@ impl TurnCh {
             let s = idx.segment(origin.seg);
             let dt = dest.t - origin.t;
             let (time, len) = if dt >= 0.0 && s.fwd.is_some() {
-                (dt * s.fwd_time as f64, dt * s.len_m as f64)
+                (dt * s.fwd_time as f64, dt * s.fwd_len_m as f64)
             } else if dt < 0.0 && s.rev.is_some() {
-                (-dt * s.rev_time as f64, -dt * s.len_m as f64)
+                (-dt * s.rev_time as f64, -dt * s.rev_len_m as f64)
             } else {
                 return None;
             };
@@ -726,7 +717,7 @@ impl TurnCh {
                 e,
                 f * cost(e as usize),
                 f * so.fwd_time as f64,
-                f * so.len_m as f64,
+                f * so.fwd_len_m as f64,
             ));
         }
         if let Some(e) = so.rev {
@@ -735,7 +726,7 @@ impl TurnCh {
                 e,
                 f * cost(e as usize),
                 f * so.rev_time as f64,
-                f * so.len_m as f64,
+                f * so.rev_len_m as f64,
             ));
         }
         // Arrival edges (original) with partial cost in to the destination.
@@ -747,7 +738,7 @@ impl TurnCh {
                 e,
                 f * cost(e as usize),
                 f * sd.fwd_time as f64,
-                f * sd.len_m as f64,
+                f * sd.fwd_len_m as f64,
             ));
         }
         if let Some(e) = sd.rev {
@@ -756,7 +747,7 @@ impl TurnCh {
                 e,
                 f * cost(e as usize),
                 f * sd.rev_time as f64,
-                f * sd.len_m as f64,
+                f * sd.rev_len_m as f64,
             ));
         }
 
@@ -777,8 +768,13 @@ impl TurnCh {
         }
 
         let (_total, expanded_nodes, (dep_t, dep_l), (arr_t, arr_l)) = best?;
-        // Map expanded path [e_o, e_1, ..., e_d] → interior original nodes
-        // (targets of all but the last expanded node), then attach partials.
+        // expanded_nodes = [e_o, e_1, ..., e_d]: original edge ids actually
+        // traversed by the search (a node in the expanded/edge-based graph
+        // *is* an original edge). Map to interior original nodes (targets of
+        // all but the last expanded node) for geometry, then sum e_1..=e_d-1
+        // directly by edge id for time/length — not by re-deriving the edge
+        // from node adjacency, which picks the wrong one when two nodes are
+        // joined by more than one directed edge (parallel OSM ways).
         let mut time = dep_t + arr_t;
         let mut length = dep_l + arr_l;
         let interior: Vec<u32> = if expanded_nodes.len() <= 1 {
@@ -789,10 +785,10 @@ impl TurnCh {
                 .map(|&e| g.edge_target(e as usize))
                 .collect()
         };
-        for w in interior.windows(2) {
-            if let Some(e) = g.neighbors(w[0]).find(|e| e.to == w[1]) {
-                time += e.time_s as f64;
-                length += e.length_m as f64;
+        if expanded_nodes.len() > 2 {
+            for &e in &expanded_nodes[1..expanded_nodes.len() - 1] {
+                time += g.edge_time(e as usize) as f64;
+                length += g.edge_length(e as usize) as f64;
             }
         }
         let mut geom = Vec::with_capacity(interior.len() + 2);
@@ -815,14 +811,15 @@ pub enum StoredCh {
     Turn(TurnCh),
 }
 
-/// 4-byte magic header for [`StoredCh::to_bytes`] (`"CHG" + format version 1`).
-const CH_MAGIC: &[u8; 4] = b"CHG1";
+/// 4-byte magic header for [`StoredCh::to_bytes`] (`"CHG" + format version 2`,
+/// bumped from `CHG1` when `TurnCh` dropped its unused `edge_src` field).
+const CH_MAGIC: &[u8; 4] = b"CHG2";
 
 /// Errors deserializing a [`StoredCh`] from bytes.
 #[derive(Debug, thiserror::Error)]
 pub enum ChDecodeError {
     #[error(
-        "not a georoute CH file: expected magic b\"CHG1\", found {0:?} (wrong file, a graph \
+        "not a georoute CH file: expected magic b\"CHG2\", found {0:?} (wrong file, a graph \
          handed to --ch, or built with an incompatible georoute version)"
     )]
     BadMagic([u8; 4]),
@@ -840,7 +837,7 @@ impl StoredCh {
     }
 
     /// Deserialize from a binary blob produced by [`StoredCh::to_bytes`].
-    /// Rejects files missing the `CHG1` magic header with a clear error
+    /// Rejects files missing the `CHG2` magic header with a clear error
     /// instead of bincode's opaque decode failure.
     pub fn from_bytes(bytes: &[u8]) -> Result<StoredCh, ChDecodeError> {
         let body = bytes.strip_prefix(CH_MAGIC).ok_or_else(|| {
@@ -973,6 +970,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn turn_ch_route_reports_the_traversed_parallel_edge_not_the_first_csr_match() {
+        // Same failure mode as the plain snapped search: a slow/long edge
+        // inserted first between the same node pair as a fast/short one.
+        // Reconstruction must sum the edge the CH search actually traversed
+        // (via the expanded path's own edge ids), not whichever parallel
+        // edge happens to come first in CSR order.
+        let coords = vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]];
+        let osm_ids = vec![0, 1, 2, 3];
+        let edges = vec![
+            RawEdge::new(0, 1, 1.0, 10.0, 0),
+            RawEdge::new(1, 0, 1.0, 10.0, 0),
+            RawEdge::new(1, 2, 100.0, 1000.0, 1), // slow/long, inserted first
+            RawEdge::new(1, 2, 1.0, 10.0, 2),     // fast/short
+            RawEdge::new(2, 1, 1.0, 10.0, 2),
+            RawEdge::new(2, 3, 1.0, 10.0, 3),
+            RawEdge::new(3, 2, 1.0, 10.0, 3),
+        ];
+        let g = Graph::from_edges(coords, osm_ids, edges, "t".into());
+        let idx = SpatialIndex::build(&g);
+        let tch = TurnCh::build(&g, Metric::Time);
+        let mut sc = ChScratch::new(g.num_edges());
+        let o = idx.snap([0.5, 0.0]).unwrap(); // mid of 0-1
+        let d = idx.snap([2.5, 0.0]).unwrap(); // mid of 2-3
+        let p = tch.route(&g, &idx, &mut sc, &o, &d).unwrap();
+        // 0.5 (partial 0->1) + 1.0 (fast 1->2) + 0.5 (partial 2->3) = 2.0.
+        assert!((p.time_s - 2.0).abs() < 1e-6, "time_s={}", p.time_s);
+        assert!((p.length_m - 20.0).abs() < 1e-6, "length_m={}", p.length_m);
     }
 
     #[test]

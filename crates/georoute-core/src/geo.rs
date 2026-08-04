@@ -61,6 +61,9 @@ pub fn convex_hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
     hull
 }
 
+/// Corner → `[(neighbor corner, occupied cell owning that boundary edge)]`.
+type CornerAdj = std::collections::HashMap<(i64, i64), Vec<((i64, i64), (i64, i64))>>;
+
 /// Concave hull of a point set via a uniform grid, returning the boundary
 /// ring(s) of the region covered by occupied cells.
 ///
@@ -71,7 +74,7 @@ pub fn convex_hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
 /// axis-aligned, resolution-dependent boundary. Returns an empty `Vec` if no
 /// points are given.
 pub fn concave_hull_grid(points: &[[f64; 2]], cell_deg: f64) -> Vec<Vec<[f64; 2]>> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     if points.is_empty() {
         return Vec::new();
     }
@@ -80,26 +83,36 @@ pub fn concave_hull_grid(points: &[[f64; 2]], cell_deg: f64) -> Vec<Vec<[f64; 2]
         .iter()
         .map(|p| ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64))
         .collect();
+    // Deterministic iteration order: `occ`'s `HashSet` order is reseeded per
+    // process, and at a diagonal pinch point (two occupied cells touching
+    // only at one shared corner) that order used to decide, arbitrarily and
+    // irreproducibly, which of the 4 edges meeting there the walk below took
+    // next — sometimes producing a self-crossing "bowtie" instead of the two
+    // separate rings the pinch actually represents.
+    let mut occ_sorted: Vec<(i64, i64)> = occ.iter().copied().collect();
+    occ_sorted.sort_unstable();
 
-    // Boundary edges as integer corner-pairs; a cell side is on the boundary if
-    // the neighboring cell across it is empty. Corners are shared exactly.
-    let mut adj: HashMap<(i64, i64), Vec<(i64, i64)>> = HashMap::new();
-    let mut add_edge = |a: (i64, i64), b: (i64, i64)| {
-        adj.entry(a).or_default().push(b);
-        adj.entry(b).or_default().push(a);
+    // Boundary edges as integer corner-pairs, each tagged with the occupied
+    // cell it bounds; a cell side is on the boundary if the neighboring cell
+    // across it is empty. Corners are shared exactly.
+    let mut adj: CornerAdj = CornerAdj::new();
+    let mut add_edge = |a: (i64, i64), b: (i64, i64), cell: (i64, i64)| {
+        adj.entry(a).or_default().push((b, cell));
+        adj.entry(b).or_default().push((a, cell));
     };
-    for &(gx, gy) in &occ {
+    for &(gx, gy) in &occ_sorted {
+        let owner = (gx, gy);
         if !occ.contains(&(gx - 1, gy)) {
-            add_edge((gx, gy), (gx, gy + 1)); // left
+            add_edge((gx, gy), (gx, gy + 1), owner); // left
         }
         if !occ.contains(&(gx + 1, gy)) {
-            add_edge((gx + 1, gy), (gx + 1, gy + 1)); // right
+            add_edge((gx + 1, gy), (gx + 1, gy + 1), owner); // right
         }
         if !occ.contains(&(gx, gy - 1)) {
-            add_edge((gx, gy), (gx + 1, gy)); // bottom
+            add_edge((gx, gy), (gx + 1, gy), owner); // bottom
         }
         if !occ.contains(&(gx, gy + 1)) {
-            add_edge((gx, gy + 1), (gx + 1, gy + 1)); // top
+            add_edge((gx, gy + 1), (gx + 1, gy + 1), owner); // top
         }
     }
 
@@ -107,35 +120,49 @@ pub fn concave_hull_grid(points: &[[f64; 2]], cell_deg: f64) -> Vec<Vec<[f64; 2]
     let mut used: HashSet<((i64, i64), (i64, i64))> = HashSet::new();
     let key = |a: (i64, i64), b: (i64, i64)| if a <= b { (a, b) } else { (b, a) };
     let mut rings = Vec::new();
-    let corners: Vec<(i64, i64)> = adj.keys().copied().collect();
+    let mut corners: Vec<(i64, i64)> = adj.keys().copied().collect();
+    corners.sort_unstable();
     for &start in &corners {
         // Each iteration finds an unused edge leaving `start` and walks a ring.
-        while let Some(&next) = adj[&start]
+        while let Some(&(next, first_cell)) = adj[&start]
             .iter()
-            .find(|&&n| !used.contains(&key(start, n)))
+            .find(|&(n, _)| !used.contains(&key(start, *n)))
         {
             // Walk the ring.
             let mut ring = vec![start];
             used.insert(key(start, next));
             let mut cur = next;
             let mut prev = start;
+            let mut via_cell = first_cell;
             while cur != start {
                 ring.push(cur);
+                // At a plain boundary turn, only one unused edge remains and
+                // this preference is moot. At a diagonal pinch (up to 4 edges
+                // meeting at one corner, 2 per touching cell), prefer the
+                // edge belonging to the *same* cell as the one just
+                // traversed — staying inside that cell's own loop instead of
+                // crossing to the diagonally-touching cell's — so the pinch
+                // resolves into two rings that touch at a point rather than
+                // one ring that crosses itself there.
                 let nxt = adj[&cur]
                     .iter()
-                    .copied()
-                    .find(|&n| n != prev && !used.contains(&key(cur, n)))
+                    .find(|&&(n, c)| n != prev && c == via_cell && !used.contains(&key(cur, n)))
                     .or_else(|| {
                         adj[&cur]
                             .iter()
-                            .copied()
-                            .find(|&n| !used.contains(&key(cur, n)))
+                            .find(|&(n, _)| *n != prev && !used.contains(&key(cur, *n)))
+                    })
+                    .or_else(|| {
+                        adj[&cur]
+                            .iter()
+                            .find(|&(n, _)| !used.contains(&key(cur, *n)))
                     });
                 match nxt {
-                    Some(n) => {
+                    Some(&(n, c)) => {
                         used.insert(key(cur, n));
                         prev = cur;
                         cur = n;
+                        via_cell = c;
                     }
                     None => break,
                 }
@@ -273,6 +300,50 @@ mod tests {
     #[test]
     fn concave_hull_empty_input() {
         assert!(concave_hull_grid(&[], 1.0).is_empty());
+    }
+
+    #[test]
+    fn concave_hull_grid_resolves_a_diagonal_pinch_without_crossing_or_nondeterminism() {
+        // Two cells touching only at one shared corner: (0,0) and (1,1)
+        // occupied, (1,0) and (0,1) empty. Must resolve into two separate
+        // unit-square rings touching at that corner, not one self-crossing
+        // "bowtie" — and the same way on every call (previously depended on
+        // `HashSet` iteration order, reseeded per process).
+        let points = [[0.5, 0.5], [1.5, 1.5]];
+        let first = concave_hull_grid(&points, 1.0);
+        for _ in 0..20 {
+            assert_eq!(
+                concave_hull_grid(&points, 1.0),
+                first,
+                "must be deterministic across calls"
+            );
+        }
+        assert_eq!(
+            first.len(),
+            2,
+            "two separate rings, not one crossing bowtie"
+        );
+        for ring in &first {
+            assert_eq!(ring.len(), 5, "each a plain closed unit square");
+            assert!((area(ring) - 1.0).abs() < 1e-9, "unit area, got {ring:?}");
+        }
+    }
+
+    #[test]
+    fn concave_hull_grid_resolves_a_chain_of_diagonal_pinches() {
+        // A diagonal chain of 3 cells, each touching the next at exactly one
+        // corner: (0,0)-(1,1)-(2,2). Two pinch points; each cell must still
+        // resolve to its own separate unit square.
+        let points = [[0.5, 0.5], [1.5, 1.5], [2.5, 2.5]];
+        let first = concave_hull_grid(&points, 1.0);
+        for _ in 0..20 {
+            assert_eq!(concave_hull_grid(&points, 1.0), first);
+        }
+        assert_eq!(first.len(), 3, "three separate rings");
+        for ring in &first {
+            assert_eq!(ring.len(), 5);
+            assert!((area(ring) - 1.0).abs() < 1e-9, "unit area, got {ring:?}");
+        }
     }
 
     /// A square ring, closed, in the given orientation.
