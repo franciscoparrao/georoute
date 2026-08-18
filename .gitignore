@@ -29,9 +29,9 @@ Cargo.lock.bak
 # Python bytecode de los scripts de análisis
 __pycache__/
 
-# Datasets crudos descargados (CASEN, GTFS): grandes y re-descargables
+# Datasets crudos descargados: grandes y re-descargables desde la fuente
 *.zip
 
-# CASEN y GTFS extraidos (re-derivables desde los zip)
+# Extracciones locales de esos datasets (re-derivables desde los zip)
 /data/casen/
 /data/gtfs_stgo/
