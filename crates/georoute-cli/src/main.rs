@@ -12,6 +12,7 @@ use clap::{Parser, Subcommand};
 use georoute_core::accessibility::{od_matrix, snap_places_indexed, two_sfca_decay};
 use georoute_core::algo::{Metric, route_snapped, seeds_for, targets_for};
 use georoute_core::ch::{Ch, ChScratch, StoredCh, TurnCh};
+use georoute_core::geocode::{Gazetteer, gazetteer_from_pbf, matches_to_geojson};
 use georoute_core::index::SpatialIndex;
 use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
 use georoute_core::{Graph, Profile, path_from_nodes, path_to_geojson};
@@ -195,6 +196,48 @@ enum Command {
         #[arg(long, default_value = "step")]
         decay: String,
     },
+    /// Build an address gazetteer from a .pbf, or query one.
+    Geocode {
+        #[command(subcommand)]
+        command: GeocodeCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GeocodeCommand {
+    /// Extract addresses, places and street names into a searchable gazetteer.
+    Build {
+        /// Input .osm.pbf file.
+        input: PathBuf,
+        /// Output gazetteer file (.gaz).
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Forward geocode: free text to coordinates.
+    Query {
+        /// Gazetteer file from `geocode build`.
+        #[arg(short, long)]
+        gazetteer: PathBuf,
+        /// Address or place name, e.g. "Av. Providencia 1234, Providencia".
+        query: String,
+        /// Maximum number of matches.
+        #[arg(short, long, default_value_t = 5)]
+        limit: usize,
+        /// Emit GeoJSON instead of a text table.
+        #[arg(long)]
+        geojson: bool,
+    },
+    /// Reverse geocode: coordinate to the nearest known address or place.
+    Reverse {
+        #[arg(short, long)]
+        gazetteer: PathBuf,
+        /// Point as "lon,lat".
+        #[arg(long)]
+        at: String,
+        /// Maximum search radius in meters.
+        #[arg(long, default_value_t = 1000.0)]
+        max_m: f64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -291,7 +334,86 @@ fn main() -> Result<()> {
         } => cmd_access(
             graph, demand, supply, minutes, max_snap, gtfs, date, &departure, &decay,
         ),
+        Command::Geocode { command } => match command {
+            GeocodeCommand::Build { input, output } => cmd_geocode_build(input, output),
+            GeocodeCommand::Query {
+                gazetteer,
+                query,
+                limit,
+                geojson,
+            } => cmd_geocode_query(gazetteer, &query, limit, geojson),
+            GeocodeCommand::Reverse {
+                gazetteer,
+                at,
+                max_m,
+            } => cmd_geocode_reverse(gazetteer, &at, max_m),
+        },
     }
+}
+
+fn load_gazetteer(path: &PathBuf) -> Result<Gazetteer> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    Gazetteer::from_bytes(&bytes).with_context(|| format!("decoding {}", path.display()))
+}
+
+fn cmd_geocode_build(input: PathBuf, output: PathBuf) -> Result<()> {
+    eprintln!("Extracting addresses from {}...", input.display());
+    let gaz = gazetteer_from_pbf(&input)
+        .with_context(|| format!("building gazetteer from {}", input.display()))?;
+    let (houses, pois, streets) = gaz.counts();
+    eprintln!(
+        "  {houses} addresses, {pois} places, {streets} streets ({} total)",
+        gaz.len()
+    );
+    let bytes = gaz.to_bytes()?;
+    fs::write(&output, &bytes).with_context(|| format!("writing {}", output.display()))?;
+    eprintln!(
+        "Wrote {} ({:.1} MB)",
+        output.display(),
+        bytes.len() as f64 / 1e6
+    );
+    Ok(())
+}
+
+fn cmd_geocode_query(gazetteer: PathBuf, query: &str, limit: usize, geojson: bool) -> Result<()> {
+    let gaz = load_gazetteer(&gazetteer)?;
+    let hits = gaz.search(query, limit);
+    if geojson {
+        println!("{}", matches_to_geojson(&hits));
+        return Ok(());
+    }
+    if hits.is_empty() {
+        eprintln!("no match for '{query}'");
+        return Ok(());
+    }
+    println!("score,lon,lat,kind,label");
+    for m in &hits {
+        println!(
+            "{:.3},{:.6},{:.6},{:?},{}",
+            m.score, m.coord[0], m.coord[1], m.kind, m.label
+        );
+    }
+    Ok(())
+}
+
+fn cmd_geocode_reverse(gazetteer: PathBuf, at: &str, max_m: f64) -> Result<()> {
+    let gaz = load_gazetteer(&gazetteer)?;
+    let point = parse_coord(at)?;
+    match gaz.reverse(point, max_m) {
+        Some(m) => {
+            println!("distance_m,lon,lat,kind,label");
+            println!(
+                "{:.1},{:.6},{:.6},{:?},{}",
+                m.distance_m.unwrap_or(0.0),
+                m.coord[0],
+                m.coord[1],
+                m.kind,
+                m.label
+            );
+        }
+        None => eprintln!("nothing within {max_m:.0} m of {at}"),
+    }
+    Ok(())
 }
 
 fn cmd_build(input: PathBuf, profile: &str, output: PathBuf) -> Result<()> {
@@ -764,9 +886,15 @@ fn cmd_matrix(graph: PathBuf, origins: PathBuf, destinations: PathBuf) -> Result
     println!("{}", header.join(","));
     for (o, row) in origins.iter().zip(&m) {
         let cells: Vec<String> = std::iter::once(o.id.clone())
+            // Six decimals of a minute (~60 µs). Two decimals looks like plenty
+            // for a travel time, but downstream analyses threshold these values
+            // (a 15-minute catchment, an isochrone band), and rounding to 0.6 s
+            // flips whichever cells sit on the cutoff. Reconciling this CSV
+            // against the in-process `two_sfca` on the same graph differed by
+            // 579 residents for exactly that reason.
             .chain(row.iter().map(|&t| {
                 if t.is_finite() {
-                    format!("{:.2}", t / 60.0)
+                    format!("{:.6}", t / 60.0)
                 } else {
                     "inf".to_string()
                 }

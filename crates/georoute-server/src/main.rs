@@ -9,6 +9,8 @@
 //!   GET  /isochrone?from=lon,lat&minutes=10,20,30
 //!   POST /matrix         {"origins":[[lon,lat],...],"destinations":[[lon,lat],...]}
 //!   POST /access         {"demand":[[lon,lat,pop],...],"supply":[[lon,lat,cap],...],"minutes":30}
+//!   GET  /geocode?q=Av. Providencia 1234, Providencia[&limit=5]   (needs --gazetteer)
+//!   GET  /reverse?at=lon,lat[&max_m=1000]                         (needs --gazetteer)
 
 use std::fs;
 use std::path::PathBuf;
@@ -27,6 +29,7 @@ use tower_http::cors::CorsLayer;
 use georoute_core::accessibility::{Decay, od_matrix, snap_places_indexed, two_sfca_decay};
 use georoute_core::algo::{Metric, route_snapped, seeds_for, targets_for};
 use georoute_core::ch::{ChScratch, StoredCh};
+use georoute_core::geocode::{Gazetteer, matches_to_geojson};
 use georoute_core::index::SpatialIndex;
 use georoute_core::isochrone::{isochrones, isochrones_to_geojson};
 use georoute_core::{Graph, endpoint_node, path_from_nodes, path_to_geojson};
@@ -42,6 +45,9 @@ struct Args {
     /// Optional contraction hierarchy (.chg) to accelerate /route.
     #[arg(long)]
     ch: Option<PathBuf>,
+    /// Optional address gazetteer (.gaz) enabling /geocode and /reverse.
+    #[arg(long)]
+    gazetteer: Option<PathBuf>,
     /// Address to bind, e.g. 127.0.0.1:8080.
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: String,
@@ -53,6 +59,7 @@ struct AppState {
     idx: SpatialIndex,
     ch: Option<StoredCh>,
     ch_label: &'static str,
+    gaz: Option<Gazetteer>,
     scratch_n: usize,
     pool: Mutex<Vec<ChScratch>>,
 }
@@ -99,11 +106,23 @@ async fn main() -> anyhow::Result<()> {
         None => (None, g.num_nodes(), "none"),
     };
 
+    let gaz = match &args.gazetteer {
+        Some(p) => {
+            eprintln!("Loading gazetteer {}...", p.display());
+            let gz = Gazetteer::from_bytes(&fs::read(p)?)?;
+            let (h, poi, st) = gz.counts();
+            eprintln!("  {h} addresses, {poi} places, {st} streets");
+            Some(gz)
+        }
+        None => None,
+    };
+
     let state = Arc::new(AppState {
         g,
         idx,
         ch,
         ch_label,
+        gaz,
         scratch_n,
         pool: Mutex::new(Vec::new()),
     });
@@ -131,6 +150,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/isochrone", get(isochrone))
         .route("/matrix", post(matrix))
         .route("/access", post(access))
+        .route("/geocode", get(geocode))
+        .route("/reverse", get(reverse))
         .layer(CorsLayer::permissive()) // a browser map (Leaflet/MapLibre) is *the* use case
         .with_state(state)
 }
@@ -173,6 +194,10 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "segments": st.idx.len(),
         "turn_restrictions": st.g.has_restrictions(),
         "ch": st.ch_label,
+        // Lets a client tell "geocoding is off" from "the address was not
+        // found" without having to probe /geocode first.
+        "geocoding": st.gaz.is_some(),
+        "gazetteer_entries": st.gaz.as_ref().map(|g| g.len()),
     }))
 }
 
@@ -399,9 +424,9 @@ async fn access(
             req.supply.len()
         )));
     }
-    if req.supply.len().saturating_mul(req.demand.len()) > MAX_MATRIX_CELLS {
+    if req.supply.len().saturating_mul(req.demand.len()) > MAX_ACCESS_CELLS {
         return Err(bad(format!(
-            "supply × demand ({} × {}) exceeds the {MAX_MATRIX_CELLS}-cell cap per request",
+            "supply × demand ({} × {}) exceeds the {MAX_ACCESS_CELLS}-cell cap per request",
             req.supply.len(),
             req.demand.len()
         )));
@@ -448,6 +473,69 @@ async fn access(
     ))
 }
 
+/// Cap on `/geocode` results per request — the ranking is only meaningful for
+/// the head of the list, and a huge `limit` just serializes noise.
+const MAX_GEOCODE_LIMIT: usize = 50;
+
+/// Widest radius `/reverse` will sweep. Beyond a few km the "nearest address"
+/// stops being a useful answer and the grid walk gets expensive.
+const MAX_REVERSE_M: f64 = 20_000.0;
+
+#[derive(Deserialize)]
+struct GeocodeQ {
+    q: String,
+    limit: Option<usize>,
+}
+
+/// Forward geocode: `?q=Av. Providencia 1234, Providencia` → GeoJSON points,
+/// best match first. Needs the server to have been started with `--gazetteer`.
+async fn geocode(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<GeocodeQ>,
+) -> Result<Response, ApiError> {
+    let gaz = st.gaz.as_ref().ok_or_else(no_gazetteer)?;
+    if q.q.trim().is_empty() {
+        return Err(bad("q must not be empty"));
+    }
+    let limit = q.limit.unwrap_or(5).clamp(1, MAX_GEOCODE_LIMIT);
+    Ok(geojson(matches_to_geojson(&gaz.search(&q.q, limit))))
+}
+
+#[derive(Deserialize)]
+struct ReverseQ {
+    at: String,
+    max_m: Option<f64>,
+}
+
+/// Reverse geocode: `?at=lon,lat` → the nearest known address or place, as a
+/// GeoJSON `FeatureCollection` (empty when nothing is within `max_m`).
+async fn reverse(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<ReverseQ>,
+) -> Result<Response, ApiError> {
+    let gaz = st.gaz.as_ref().ok_or_else(no_gazetteer)?;
+    let at = parse_coord(&q.at)?;
+    let max_m = q.max_m.unwrap_or(1_000.0);
+    if !max_m.is_finite() || max_m <= 0.0 {
+        return Err(bad(format!("max_m must be finite and positive: {max_m}")));
+    }
+    let hits: Vec<_> = gaz
+        .reverse(at, max_m.min(MAX_REVERSE_M))
+        .into_iter()
+        .collect();
+    Ok(geojson(matches_to_geojson(&hits)))
+}
+
+/// Both geocoding routes exist unconditionally so the API surface does not
+/// change shape with configuration; without a gazetteer they say so plainly
+/// instead of 404-ing as if the endpoint were unknown.
+fn no_gazetteer() -> ApiError {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "geocoding is not enabled: start georoute-server with --gazetteer <file.gaz>".into(),
+    )
+}
+
 // --- helpers ---------------------------------------------------------------
 
 type ApiError = (StatusCode, String);
@@ -477,13 +565,24 @@ fn task_panicked(_: tokio::task::JoinError) -> ApiError {
 /// request can't tie up every worker thread for the whole process.
 const MAX_SEARCH_SOURCES: usize = 2_000;
 
-/// `/matrix`'s response (`origins × destinations` cells) and `/access`'s
-/// per-supply scratch (`supply × demand` floats) both scale with the
-/// *product* of the two point counts, not just the side bounded by
-/// [`MAX_SEARCH_SOURCES`] — a request with few origins/supply points but a
-/// huge destinations/demand list (uncapped otherwise) can still allocate
-/// gigabytes from one small POST body. Cap the product directly.
+/// `/matrix`'s response scales with the *product* of the two point counts, not
+/// just the side bounded by [`MAX_SEARCH_SOURCES`] — a request with few origins
+/// but a huge destinations list (uncapped otherwise) can serialize gigabytes of
+/// JSON from one small POST body. Here the cells *are* the response, so the cap
+/// stays tight.
 const MAX_MATRIX_CELLS: usize = 1_000_000;
+
+/// `/access` also scales with `supply × demand`, but those cells are internal
+/// scratch (`Vec<f64>` per supply point), *not* the response — which is only
+/// `O(demand)` scores. One cell is 8 bytes, so this bound is ~160 MB of
+/// transient scratch, and the search fan-out that dominates runtime is already
+/// capped by [`MAX_SEARCH_SOURCES`].
+///
+/// It is deliberately far looser than [`MAX_MATRIX_CELLS`]: a real 2SFCA run
+/// covers every census block in a metro area (~50k for Chile's Región
+/// Metropolitana) against every service point, and the old shared 1M-cell cap
+/// rejected anything past ~19 service points.
+const MAX_ACCESS_CELLS: usize = 20_000_000;
 
 /// `/isochrone` re-filters all of `g.num_nodes()` and runs a convex-hull
 /// computation *per cutoff* — unlike `/matrix`/`/access`, nothing bounded how
@@ -601,6 +700,7 @@ mod tests {
             idx,
             ch: None,
             ch_label: "none",
+            gaz: None,
             scratch_n: 0,
             pool: Mutex::new(Vec::new()),
         })
@@ -631,6 +731,7 @@ mod tests {
         Arc::new(AppState {
             g,
             idx,
+            gaz: None,
             ch: Some(StoredCh::Node(ch)),
             ch_label: "node",
             scratch_n,
@@ -855,12 +956,26 @@ mod tests {
     async fn access_caps_oversized_cell_product() {
         let app = build_app(test_state());
         let supply: Vec<[f64; 3]> = (0..MAX_SEARCH_SOURCES).map(|_| [1.0, 0.0, 100.0]).collect();
-        let demand: Vec<[f64; 3]> = (0..(MAX_MATRIX_CELLS / MAX_SEARCH_SOURCES + 1))
+        let demand: Vec<[f64; 3]> = (0..(MAX_ACCESS_CELLS / MAX_SEARCH_SOURCES + 1))
             .map(|_| [0.0, 1.0, 500.0])
             .collect();
         let body = json!({"demand": demand, "supply": supply, "minutes": 30.0});
         let resp = app.oneshot(post_json("/access", body)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A metro-scale 2SFCA — every census block in a region against a realistic
+    /// number of service points — must survive the cell cap. This is the shape
+    /// the old shared `MAX_MATRIX_CELLS` bound rejected past ~19 supply points.
+    #[tokio::test]
+    async fn access_admits_a_metro_scale_2sfca() {
+        let app = build_app(test_state());
+        let supply: Vec<[f64; 3]> = (0..200).map(|_| [1.0, 0.0, 100.0]).collect();
+        let demand: Vec<[f64; 3]> = (0..50_397).map(|_| [0.0, 1.0, 500.0]).collect();
+        assert!(supply.len() * demand.len() > MAX_MATRIX_CELLS);
+        let body = json!({"demand": demand, "supply": supply, "minutes": 30.0});
+        let resp = app.oneshot(post_json("/access", body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -873,6 +988,137 @@ mod tests {
         });
         let resp = app.oneshot(post_json("/access", body)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Same graph as `test_state`, plus a small gazetteer covering it.
+    fn test_state_with_gazetteer() -> Arc<AppState> {
+        use georoute_core::geocode::{Record, gazetteer_from_records};
+        let gaz = gazetteer_from_records([
+            Record {
+                name: Some("Clínica Uno".into()),
+                street: Some("Avenida Providencia".into()),
+                housenumber: Some("1234".into()),
+                city: Some("Providencia".into()),
+                coord: [0.0, 1.0],
+            },
+            Record {
+                name: None,
+                street: Some("Avenida Providencia".into()),
+                housenumber: Some("2500".into()),
+                city: Some("Providencia".into()),
+                coord: [1.0, 1.0],
+            },
+        ]);
+        let st = test_state();
+        Arc::new(AppState {
+            g: Graph::from_bytes(&st.g.to_bytes().unwrap()).unwrap(),
+            idx: SpatialIndex::build(&st.g),
+            ch: None,
+            ch_label: "none",
+            gaz: Some(gaz),
+            scratch_n: 0,
+            pool: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn geocode_returns_the_best_match_first() {
+        let app = build_app(test_state_with_gazetteer());
+        let resp = app
+            .oneshot(get("/geocode?q=Avenida+Providencia+1234&limit=2"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        let f = &v["features"][0];
+        assert_eq!(f["geometry"]["coordinates"], json!([0.0, 1.0]));
+        assert_eq!(f["properties"]["housenumber"], "1234");
+    }
+
+    #[tokio::test]
+    async fn geocode_without_a_gazetteer_says_so() {
+        // Not a 404: the route exists, the data behind it was not configured.
+        let app = build_app(test_state());
+        let resp = app.oneshot(get("/geocode?q=whatever")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn geocode_rejects_an_empty_query() {
+        let app = build_app(test_state_with_gazetteer());
+        let resp = app.oneshot(get("/geocode?q=++")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn geocode_caps_an_oversized_limit() {
+        let app = build_app(test_state_with_gazetteer());
+        let resp = app
+            .oneshot(get("/geocode?q=Providencia&limit=100000"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert!(v["features"].as_array().unwrap().len() <= MAX_GEOCODE_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn reverse_finds_the_nearest_entry() {
+        let app = build_app(test_state_with_gazetteer());
+        let resp = app
+            .oneshot(get("/reverse?at=0.0001,1.0001&max_m=5000"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert_eq!(v["features"][0]["properties"]["housenumber"], "1234");
+    }
+
+    #[tokio::test]
+    async fn reverse_returns_an_empty_collection_when_nothing_is_near() {
+        let app = build_app(test_state_with_gazetteer());
+        // ~55 km from the nearest entry, with a 1 m tolerance.
+        let resp = app
+            .oneshot(get("/reverse?at=0.5,0.5&max_m=1"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert!(v["features"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reverse_rejects_a_bad_coordinate_and_a_bad_radius() {
+        let app = build_app(test_state_with_gazetteer());
+        let resp = app
+            .clone()
+            .oneshot(get("/reverse?at=999,999"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = app.oneshot(get("/reverse?at=0,1&max_m=-5")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn health_reports_whether_geocoding_is_enabled() {
+        let v = json_body(
+            build_app(test_state())
+                .oneshot(get("/health"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(v["geocoding"], json!(false));
+        let v = json_body(
+            build_app(test_state_with_gazetteer())
+                .oneshot(get("/health"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(v["geocoding"], json!(true));
+        assert_eq!(v["gazetteer_entries"], json!(2));
     }
 
     #[test]

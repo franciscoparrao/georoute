@@ -652,11 +652,12 @@ fn access_permits(value: &str) -> bool {
 }
 
 /// Whether a node blocks this profile: an explicit access override on the
-/// node wins; absent one, fall back to each `barrier` value's usual default
-/// (e.g. a bollard stops cars but not pedestrians; a gate stops everyone).
+/// node wins, then `locked=yes`, and absent both, each `barrier` value's usual
+/// default (e.g. a bollard stops cars but not pedestrians; a wall stops
+/// everyone; an unlocked gate stops no one).
 fn node_is_blocked<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>, motorized: bool) -> bool {
-    let (mut barrier, mut access, mut vehicle, mut motor_vehicle, mut foot) =
-        (None, None, None, None, None);
+    let (mut barrier, mut access, mut vehicle, mut motor_vehicle, mut foot, mut locked) =
+        (None, None, None, None, None, None);
     for (k, v) in tags {
         match k {
             "barrier" => barrier = Some(v),
@@ -664,6 +665,7 @@ fn node_is_blocked<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>, motorized
             "vehicle" => vehicle = Some(v),
             "motor_vehicle" => motor_vehicle = Some(v),
             "foot" => foot = Some(v),
+            "locked" => locked = Some(v),
             _ => {}
         }
     }
@@ -671,19 +673,47 @@ fn node_is_blocked<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>, motorized
     if let Some(v) = effective_access(access, vehicle, motor_vehicle, foot, motorized) {
         return !access_permits(v);
     }
+    // `locked=yes` is how OSM says a gate is shut for good. It only matters for
+    // the barriers that are otherwise passable — a locked wall is still a wall.
+    if locked == Some("yes") {
+        return true;
+    }
     barrier_blocks_by_default(barrier, motorized)
 }
 
 /// Default passability of a `barrier=*` value absent an explicit access tag.
+///
+/// The guiding rule is that the *barrier* tag describes what is physically
+/// there, while `access=*` and `locked=*` describe whether you may pass. A
+/// gate exists in order to be opened, so a bare `barrier=gate` says nothing
+/// about permission and must not be read as a closure — that is what the
+/// access tags are for, and mappers do use them: in the Santiago extract 15 758
+/// gates carry `access=private` against 3 716 with no access tag at all.
+/// Treating the untagged remainder as shut disconnected real streets and
+/// systematically overstated travel times. OSRM, GraphHopper and Valhalla all
+/// route through an untagged gate.
 fn barrier_blocks_by_default(barrier: &str, motorized: bool) -> bool {
     match barrier {
+        // Openings and control points: you pass through, at most slowing down.
+        // `entrance` in particular is a *gap* in a wall or fence, not an
+        // obstacle — the previous catch-all read it as impassable.
+        "no" | "kerb" | "cattle_grid" | "entrance" | "border_control" | "toll_booth"
+        | "toll_gate" | "sally_port" | "height_restrictor" | "arch" | "bump_gate" => false,
+        // Gates: passable unless `access`/`locked` says otherwise (handled above).
+        "gate" | "lift_gate" | "swing_gate" | "hampshire_gate" | "wicket_gate" => false,
         // Meant to stop vehicles; pedestrians pass through by default.
-        "bollard" | "cycle_barrier" | "kissing_gate" | "stile" | "lift_gate" | "block" => motorized,
-        // A kerb/dropped-kerb marker and a "no" barrier value never block anyone.
-        "no" | "kerb" => false,
-        // Engineered to stop livestock while letting vehicles/pedestrians through.
-        "cattle_grid" => false,
-        // gate, wall, fence, entrance, ... block everyone until tagged open.
+        "bollard"
+        | "cycle_barrier"
+        | "kissing_gate"
+        | "stile"
+        | "block"
+        | "chain"
+        | "bar"
+        | "turnstile"
+        | "full-height_turnstile"
+        | "motorcycle_barrier"
+        | "debris" => motorized,
+        // wall, fence, hedge, ditch, jersey_barrier, ... stop everyone.
         _ => true,
     }
 }
@@ -952,8 +982,8 @@ mod tests {
     fn barrier_defaults_let_pedestrians_through_but_not_cars() {
         assert!(barrier_blocks_by_default("bollard", true));
         assert!(!barrier_blocks_by_default("bollard", false));
-        assert!(barrier_blocks_by_default("gate", true));
-        assert!(barrier_blocks_by_default("gate", false));
+        assert!(barrier_blocks_by_default("block", true));
+        assert!(!barrier_blocks_by_default("block", false));
     }
 
     #[test]
@@ -964,12 +994,75 @@ mod tests {
         assert!(!barrier_blocks_by_default("cattle_grid", false));
     }
 
+    /// Regression: an untagged gate used to block everyone, which disconnected
+    /// real streets. A gate exists to be opened — `access=*` and `locked=*`
+    /// carry the restriction, not the bare `barrier` tag.
+    #[test]
+    fn an_untagged_gate_does_not_block() {
+        for g in ["gate", "lift_gate", "swing_gate"] {
+            assert!(!barrier_blocks_by_default(g, true), "{g} blocked a car");
+            assert!(
+                !barrier_blocks_by_default(g, false),
+                "{g} blocked a pedestrian"
+            );
+        }
+        assert!(!node_is_blocked(
+            vec![("barrier", "gate")].into_iter(),
+            true
+        ));
+    }
+
+    /// Regression: `barrier=entrance` is a *gap* in a wall or fence, not an
+    /// obstacle. The old catch-all read every unlisted value as impassable.
+    #[test]
+    fn openings_and_control_points_do_not_block() {
+        for b in [
+            "entrance",
+            "border_control",
+            "toll_booth",
+            "sally_port",
+            "height_restrictor",
+            "arch",
+        ] {
+            assert!(!barrier_blocks_by_default(b, true), "{b} blocked a car");
+        }
+    }
+
+    #[test]
+    fn solid_barriers_still_block_everyone() {
+        for b in ["wall", "fence", "hedge", "jersey_barrier", "ditch"] {
+            assert!(barrier_blocks_by_default(b, true), "{b} let a car through");
+            assert!(
+                barrier_blocks_by_default(b, false),
+                "{b} let a pedestrian through"
+            );
+        }
+    }
+
+    #[test]
+    fn a_locked_gate_blocks() {
+        // `locked=yes` is how OSM says a passable-by-default barrier is shut.
+        let tags = vec![("barrier", "gate"), ("locked", "yes")];
+        assert!(node_is_blocked(tags.into_iter(), true));
+        // ... but an explicit access tag still outranks it.
+        let tags = vec![
+            ("barrier", "gate"),
+            ("locked", "yes"),
+            ("motor_vehicle", "yes"),
+        ];
+        assert!(!node_is_blocked(tags.into_iter(), true));
+        // `locked=no` says nothing new.
+        let tags = vec![("barrier", "gate"), ("locked", "no")];
+        assert!(!node_is_blocked(tags.into_iter(), true));
+    }
+
     #[test]
     fn node_is_blocked_respects_explicit_access_override() {
         // A gate explicitly tagged motor_vehicle=yes should not block cars.
         let tags = vec![("barrier", "gate"), ("motor_vehicle", "yes")];
         assert!(!node_is_blocked(tags.into_iter(), true));
-        let tags = vec![("barrier", "gate")];
+        // ... and one tagged access=private still does.
+        let tags = vec![("barrier", "gate"), ("access", "private")];
         assert!(node_is_blocked(tags.into_iter(), true));
         let tags = vec![("barrier", "bollard")];
         assert!(!node_is_blocked(tags.into_iter(), false));

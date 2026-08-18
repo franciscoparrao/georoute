@@ -24,10 +24,11 @@ impl Profile {
             .map(|(_, v)| *v)
     }
 
-    /// Build a profile by name. Supported: `car`, `foot`/`walk`.
+    /// Build a profile by name. Supported: `car`, `car-osrm`, `foot`/`walk`.
     pub fn by_name(name: &str) -> Option<Profile> {
         match name.to_ascii_lowercase().as_str() {
             "car" | "driving" | "auto" => Some(Self::car()),
+            "car-osrm" | "car_osrm" | "osrm" => Some(Self::car_osrm()),
             "foot" | "walk" | "walking" | "pedestrian" | "caminata" => Some(Self::foot()),
             _ => None,
         }
@@ -56,6 +57,45 @@ impl Profile {
                 ("living_street", 10.0),
                 ("service", 20.0),
                 ("road", 30.0),
+            ],
+        }
+    }
+
+    /// Motorized profile using OSRM's stock `car.lua` speed table verbatim.
+    ///
+    /// Exists so the *speed profile* can be treated as an experimental factor
+    /// rather than as ground truth. Any network-routed accessibility result
+    /// rests on an assumed speed per road class exactly as a straight-line
+    /// proxy rests on a single assumed constant — the difference is a vector of
+    /// assumptions instead of a scalar one, not the absence of assumptions.
+    /// Re-running an analysis under both profiles measures how much of the
+    /// result is the network and how much is the profile.
+    ///
+    /// The two tables are not a uniform rescaling of one another
+    /// (`unclassified` differs by 1.6×, `living_street` not at all), so
+    /// swapping them is a genuine perturbation and not equivalent to shifting a
+    /// catchment threshold.
+    pub fn car_osrm() -> Profile {
+        Profile {
+            name: "car-osrm".into(),
+            respect_oneway: true,
+            motorized: true,
+            speeds: vec![
+                ("motorway", 90.0),
+                ("motorway_link", 45.0),
+                ("trunk", 85.0),
+                ("trunk_link", 40.0),
+                ("primary", 65.0),
+                ("primary_link", 30.0),
+                ("secondary", 55.0),
+                ("secondary_link", 25.0),
+                ("tertiary", 40.0),
+                ("tertiary_link", 20.0),
+                ("unclassified", 25.0),
+                ("residential", 25.0),
+                ("living_street", 10.0),
+                ("service", 15.0),
+                ("road", 25.0),
             ],
         }
     }

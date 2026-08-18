@@ -62,14 +62,44 @@ salud, admisión) y equidad en Chile.
       `two_sfca_decay`); CLI `access --decay`. También en multimodal.
 - [x] (v0.2) Isócronas de borde cóncavo (`geo.rs::concave_hull_grid`); CLI
       `isochrone --concave <metros>` → MultiPolygon GeoJSON.
+- [x] (v0.2) Geocoding dirección→coordenada (`geocode.rs`): segunda pasada
+      sobre el PBF recogiendo `addr:*`, POIs con nombre y nombres de calle
+      (routing los descarta). Gazetteer `.gaz` = índice invertido + grilla para
+      reverse. Normalización chilena (`Av.`/`Avda.`→avenida, `Gral.`→general,
+      folding de tildes/ñ, marcador `N°`). Bolsas de tokens separadas para
+      calle-vs-comuna (Providencia/Vitacura son ambas cosas). Clustering
+      espacial de calles homónimas (`STREET_MERGE_M`). CLI `geocode
+      build|query|reverse`; server `GET /geocode` y `GET /reverse` tras
+      `--gazetteer`. `gazetteer_from_records` para indexar datos propios.
+      RM: 363.483 entradas (278k direcciones, 30k lugares, 55k calles), 5 s.
 - [ ] (v0.2) rRAPTOR (dirección demanda→oferta); PyO3 + WASM;
-      mejorar orden contracción CH; GTFS-RT pull por red opcional.
+      mejorar orden contracción CH; GTFS-RT pull por red opcional;
+      interpolación de numeración en calles (hoy cae al número mapeado más
+      cercano) y geocoding fuzzy (hoy exige coincidencia exacta de token).
 
 ## Arquitectura tentativa
 - `georoute-core`: grafo, algoritmos de caminos, isócronas.
-- `georoute-cli`: binario `georoute` (build/route/isochrone/matrix/access/ch).
-- `georoute-server`: binario HTTP (axum) que precarga grafo+CH y sirve JSON
-  (/route /isochrone /matrix /access /health). Pool de ChScratch para concurrencia.
+- `georoute-cli`: binario `georoute` (build/route/isochrone/matrix/access/ch/geocode).
+- `georoute-server`: binario HTTP (axum) que precarga grafo+CH+gazetteer y sirve
+  JSON (/route /isochrone /matrix /access /geocode /reverse /health). Pool de
+  ChScratch para concurrencia.
+
+## Consumidores externos de la API
+`~/proyectos/prospeccion_market` (crate `prospector-enrich`, `src/georoute.rs`)
+usa `/isochrone`, `/matrix` y `/access` con un `GeorouteClient`. **Avisar antes
+de cambiar formato de coordenadas (`lon,lat`), nombres de campo o unidades
+(minutos) en esos tres.** Notas de integración vigentes:
+- `/access` descarta en silencio los puntos que no snapean dentro de `max_snap`
+  (default 2000 m), así que la respuesta **no está alineada por índice** con el
+  request — hay que re-matchear por `lon`/`lat` (se devuelve la coord original).
+- `/matrix` snapea con `INFINITY`: nunca dropea (sí alineado por índice), pero
+  tampoco avisa si un punto está lejísimos de la red.
+- Topes: `MAX_SEARCH_SOURCES=2000`, `MAX_MATRIX_CELLS=1_000_000` (respuesta de
+  /matrix), `MAX_ACCESS_CELLS=20_000_000` (scratch de /access — más laxo a
+  propósito: la RM tiene ~50k manzanas), `MAX_ISOCHRONE_CUTOFFS=50`,
+  `MAX_GEOCODE_LIMIT=50`, `MAX_REVERSE_M=20_000`.
+- El CH **solo** acelera `/route`; `/matrix`, `/isochrone` y `/access` corren
+  Dijkstra plano.
 - Targets pendientes: Python (PyO3) + WASM.
 - Salidas vectoriales/raster integrables con SurtGIS.
 

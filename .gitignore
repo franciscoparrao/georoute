@@ -5,6 +5,7 @@ Cargo.lock.bak
 # Build artifacts and data caches
 *.grt
 *.chg
+*.gaz
 /data/*.osm.pbf
 
 # Generated outputs (keep the small input sample CSVs)
@@ -24,3 +25,13 @@ Cargo.lock.bak
 /docs/acceso-salud-rm.html
 /data/rm_hospitales.csv
 /data/rm_manzanas.csv
+
+# Python bytecode de los scripts de análisis
+__pycache__/
+
+# Datasets crudos descargados (CASEN, GTFS): grandes y re-descargables
+*.zip
+
+# CASEN y GTFS extraidos (re-derivables desde los zip)
+/data/casen/
+/data/gtfs_stgo/

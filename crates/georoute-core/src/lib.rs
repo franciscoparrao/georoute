@@ -22,6 +22,7 @@ pub mod accessibility;
 pub mod algo;
 pub mod ch;
 pub mod geo;
+pub mod geocode;
 pub mod graph;
 pub mod index;
 pub mod isochrone;
